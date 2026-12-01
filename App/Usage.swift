@@ -166,7 +166,8 @@ enum Prices {
 
     private static func keep(_ all: [String: Any]) -> [String: [String: Double]] {
         var out: [String: [String: Double]] = [:]
-        for (model, value) in all where !model.contains("/") && (model.hasPrefix("gpt-") || model.hasPrefix("claude-")) {
+        for (model, value) in all where !model.contains("/")
+            && (model.hasPrefix("gpt-") || model.hasPrefix("claude-") || model.hasPrefix("gemini-")) {
             guard let fields = value as? [String: Any] else { continue }
             var row: [String: Double] = [:]
             for (field, v) in fields where field.contains("cost") && suffixes.contains(where: field.hasSuffix)
@@ -600,6 +601,304 @@ enum ClaudeTokenUsage {
     }
 }
 
+/// Antigravity & agy CLI usage from ~/.gemini/antigravity*/conversations/*.db (WAL-mode SQLite),
+/// priced via LiteLLM (or standard Gemini API fallback list prices) in US dollars.
+enum AntigravityTokenUsage {
+    struct FileProgress: Codable {
+        var stamp: Double = 0
+        var size = 0
+        var days: [String: Double] = [:]
+        var models: ModelDays = [:]
+    }
+    struct Cache: Codable { var version = 1; var files: [String: FileProgress] = [:] }
+    struct Scan { var daily: [String: Double] = [:]; var models: ModelDays = [:] }
+
+    static func normalizeModel(_ raw: String) -> String {
+        var model = CodexTokenUsage.baseModel(raw.lowercased())
+        let suffixes = ["-low", "-medium", "-high", "-xhigh", "-max", "-trial"]
+        var stripped = true
+        while stripped {
+            stripped = false
+            for suffix in suffixes where model.hasSuffix(suffix) {
+                model = String(model.dropLast(suffix.count))
+                stripped = true
+                break
+            }
+        }
+        return model
+    }
+
+    static func cost(model: String, input: Double, cacheRead: Double, output: Double) -> Double {
+        if let row = Prices.row(model),
+           let i = row["input_cost_per_token"],
+           let o = row["output_cost_per_token"] {
+            let c = row["cache_read_input_token_cost"] ?? i * 0.1
+            return input * i + cacheRead * c + output * o
+        }
+        guard model.hasPrefix("gemini-") else { return 0 }
+        let i: Double
+        let o: Double
+        let c: Double
+        if model.contains("argon") || model.contains("lite") {
+            i = 2.5e-7; o = 1.5e-6; c = 2.5e-8
+        } else if model.contains("carbon") || model.contains("hydrogen") || model.contains("flash") {
+            i = 5e-7; o = 3e-6; c = 5e-8
+        } else {
+            i = 2e-6; o = 1.2e-5; c = 2e-7
+        }
+        return input * i + cacheRead * c + output * o
+    }
+
+    private static func readVarint(_ data: Data, _ index: inout Int) -> UInt64? {
+        var value: UInt64 = 0
+        var shift: UInt64 = 0
+        let count = data.count
+        while index < count {
+            let byte = data[index]
+            index += 1
+            value |= UInt64(byte & 0x7F) << shift
+            if (byte & 0x80) == 0 { return value }
+            shift += 7
+            if shift >= 64 { return nil }
+        }
+        return nil
+    }
+
+    private static func forEachField(_ data: Data, _ body: (Int, Int, UInt64, Range<Int>) -> Void) {
+        var index = data.startIndex
+        let end = data.endIndex
+        while index < end {
+            guard let tag = readVarint(data, &index) else { break }
+            let field = Int(tag >> 3)
+            let wireType = Int(tag & 7)
+            guard field > 0 else { break }
+            switch wireType {
+            case 0:
+                guard let value = readVarint(data, &index) else { return }
+                body(field, wireType, value, index..<index)
+            case 1:
+                guard index + 8 <= end else { return }
+                index += 8
+                body(field, wireType, 0, (index - 8)..<index)
+            case 2:
+                guard let length = readVarint(data, &index) else { return }
+                let len = Int(clamping: length)
+                guard len >= 0, index + len <= end else { return }
+                let range = index..<(index + len)
+                index += len
+                body(field, wireType, 0, range)
+            case 5:
+                guard index + 4 <= end else { return }
+                index += 4
+                body(field, wireType, 0, (index - 4)..<index)
+            default:
+                return
+            }
+        }
+    }
+
+    private static func parseStepTimestamp(_ meta: Data) -> Int64? {
+        var timestamp: Int64?
+        forEachField(meta) { field, wireType, _, range in
+            guard timestamp == nil, field == 1, wireType == 2 else { return }
+            forEachField(meta.subdata(in: range)) { subField, subWire, subVal, _ in
+                if timestamp == nil, subField == 1, subWire == 0, subVal > 1_600_000_000, subVal < 2_100_000_000 {
+                    timestamp = Int64(subVal)
+                }
+            }
+        }
+        return timestamp
+    }
+
+    private static func parseGenMetadata(_ blob: Data) -> (steps: [Int], calls: [(model: String, input: Double, cacheRead: Double, output: Double)]) {
+        var steps: [Int] = []
+        var calls: [(String, Double, Double, Double)] = []
+        forEachField(blob) { field, wireType, value, range in
+            if field == 2 {
+                if wireType == 0 {
+                    steps.append(Int(clamping: value))
+                } else if wireType == 2 {
+                    let sub = blob.subdata(in: range)
+                    var pos = 0
+                    while pos < sub.count {
+                        guard let idx = readVarint(sub, &pos) else { break }
+                        steps.append(Int(clamping: idx))
+                    }
+                }
+            } else if field == 1, wireType == 2 {
+                var model: String?
+                var input = 0.0, output = 0.0, cacheRead = 0.0
+                let sub = blob.subdata(in: range)
+                forEachField(sub) { sf, swt, _, sr in
+                    if sf == 19, swt == 2 {
+                        model = String(data: sub.subdata(in: sr), encoding: .utf8)
+                    } else if sf == 4, swt == 2 {
+                        forEachField(sub.subdata(in: sr)) { uf, uwt, uv, _ in
+                            guard uwt == 0 else { return }
+                            switch uf {
+                            case 2: input = Double(uv)
+                            case 3: output = Double(uv)
+                            case 5: cacheRead = Double(uv)
+                            default: break
+                            }
+                        }
+                    }
+                }
+                if let model, !model.isEmpty {
+                    calls.append((normalizeModel(model), input, cacheRead, output))
+                }
+            }
+        }
+        return (steps, calls)
+    }
+
+    private static func fileStats(_ url: URL) -> (stamp: Double, size: Int) {
+        let fm = FileManager.default
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        func stat(_ u: URL) -> (Double, Int) {
+            guard fm.fileExists(atPath: u.path),
+                  let vals = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else { return (0, 0) }
+            return (vals.contentModificationDate?.timeIntervalSince1970 ?? 0, vals.fileSize ?? 0)
+        }
+        let main = stat(url)
+        let wal = stat(walURL)
+        return (max(main.0, wal.0), main.1 + wal.1)
+    }
+
+    private static func queryDB(_ db: OpaquePointer?, stamp: Double, size: Int) -> FileProgress? {
+        sqlite3_busy_timeout(db, 2000)
+        var stepTS: [Int: Int64] = [:]
+        var stmtSteps: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT idx, metadata FROM steps", -1, &stmtSteps, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmtSteps) }
+        while sqlite3_step(stmtSteps) == SQLITE_ROW {
+            let idx = Int(sqlite3_column_int64(stmtSteps, 0))
+            if let ptr = sqlite3_column_blob(stmtSteps, 1) {
+                let count = Int(sqlite3_column_bytes(stmtSteps, 1))
+                if count > 0, let ts = parseStepTimestamp(Data(bytes: ptr, count: count)) {
+                    stepTS[idx] = ts
+                }
+            }
+        }
+
+        var progress = FileProgress(stamp: stamp, size: size)
+        let fallbackTS = Int64(stamp > 0 ? stamp : Date().timeIntervalSince1970)
+        var stmtGen: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT data FROM gen_metadata", -1, &stmtGen, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmtGen) }
+        while sqlite3_step(stmtGen) == SQLITE_ROW {
+            guard let ptr = sqlite3_column_blob(stmtGen, 0) else { continue }
+            let count = Int(sqlite3_column_bytes(stmtGen, 0))
+            guard count > 0 else { continue }
+            let parsed = parseGenMetadata(Data(bytes: ptr, count: count))
+            guard !parsed.calls.isEmpty else { continue }
+            let ts = parsed.steps.lazy.compactMap { stepTS[$0] }.first ?? fallbackTS
+            let day = UsageStore.dayKey(Date(timeIntervalSince1970: TimeInterval(ts)))
+            for call in parsed.calls {
+                let usd = cost(model: call.model, input: call.input, cacheRead: call.cacheRead, output: call.output)
+                if usd > 0 { progress.days[day, default: 0] += usd }
+                progress.models[day, default: [:]][call.model, default: TokenDay()] += TokenDay(
+                    input: call.input,
+                    output: call.output,
+                    cacheRead: call.cacheRead,
+                    cacheWrite: 0,
+                    usd: usd
+                )
+            }
+        }
+        return progress
+    }
+
+    private static func readDB(_ url: URL, stamp: Double, size: Int) -> FileProgress? {
+        var db: OpaquePointer?
+        if sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK {
+            let result = queryDB(db, stamp: stamp, size: size)
+            sqlite3_close(db)
+            if let result { return result }
+        } else {
+            sqlite3_close(db)
+        }
+
+        // WAL-mode DBs without a -shm file reject SQLITE_OPEN_READONLY with SQLITE_CANTOPEN.
+        let fm = FileManager.default
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        let walSize = (try? walURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if walSize == 0 {
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.queryItems = [URLQueryItem(name: "mode", value: "ro"), URLQueryItem(name: "immutable", value: "1")]
+            if let uri = components?.url?.absoluteString {
+                var immDB: OpaquePointer?
+                if sqlite3_open_v2(uri, &immDB, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK {
+                    let result = queryDB(immDB, stamp: stamp, size: size)
+                    sqlite3_close(immDB)
+                    if let result { return result }
+                } else {
+                    sqlite3_close(immDB)
+                }
+            }
+            return nil
+        }
+
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("agy-db-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        let tmpDB = tmpDir.appendingPathComponent(url.lastPathComponent)
+        let tmpWAL = URL(fileURLWithPath: tmpDB.path + "-wal")
+        guard (try? fm.copyItem(at: url, to: tmpDB)) != nil,
+              (try? fm.copyItem(at: walURL, to: tmpWAL)) != nil else { return nil }
+        var rwDB: OpaquePointer?
+        guard sqlite3_open_v2(tmpDB.path, &rwDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            sqlite3_close(rwDB)
+            return nil
+        }
+        let result = queryDB(rwDB, stamp: stamp, size: size)
+        sqlite3_close(rwDB)
+        return result
+    }
+
+    static func scan() -> Scan {
+        let fm = FileManager.default
+        let gemini = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini", isDirectory: true)
+        let dirs = [
+            gemini.appendingPathComponent("antigravity/conversations", isDirectory: true),
+            gemini.appendingPathComponent("antigravity-cli/conversations", isDirectory: true),
+        ]
+        var cache = Disk.read(Cache.self, "antigravity-usage-v2.json") ?? Cache()
+        var dirty = false
+
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for url in items where url.pathExtension == "db" {
+                let stats = fileStats(url)
+                if let existing = cache.files[url.path], existing.stamp == stats.stamp, existing.size == stats.size, stats.stamp > 0 {
+                    continue
+                }
+                if let fresh = readDB(url, stamp: stats.stamp, size: stats.size) {
+                    cache.files[url.path] = fresh
+                    dirty = true
+                }
+            }
+        }
+        if dirty { Disk.write(cache, "antigravity-usage-v2.json") }
+        Disk.remove("antigravity-usage-v1.json")
+
+        var scan = Scan()
+        for progress in cache.files.values {
+            for (day, usd) in progress.days { scan.daily[day, default: 0] += usd }
+            for (day, models) in progress.models {
+                for (model, tokens) in models {
+                    scan.models[day, default: [:]][model, default: TokenDay()] += tokens
+                }
+            }
+        }
+        return scan
+    }
+}
+
 /// 30-day usage for every card, refreshed with the balances (every 5 minutes).
 @Observable @MainActor
 final class UsageStore {
@@ -611,11 +910,14 @@ final class UsageStore {
     private struct BalanceTrail: Codable { var last: Double; var days: [String: Double] }
     private var trails: [UUID: BalanceTrail]
     private var accountTokens: [String: [String: Double]] = [:]
-    /// Codex account id → day → model → tokens, and Claude Code's day → model → tokens (all relays together).
+    /// Codex account id → day → model → tokens, and Claude Code's / Antigravity's day → model → tokens.
     private(set) var codexModels: [String: ModelDays] = [:]
     private(set) var claudeModels: ModelDays = [:]
+    private(set) var agyDaily: [String: Double] = [:]
+    private(set) var agyModels: ModelDays = [:]
     private var scanning = false
     private var scanningClaude = false
+    private var scanningAGY = false
 
     private init() {
         trails = Disk.read([UUID: BalanceTrail].self, "balance-trails.json") ?? [:]
@@ -720,6 +1022,16 @@ final class UsageStore {
         await freshPrices()
         claudeModels = await Task.detached(priority: .utility) { ClaudeTokenUsage.scan() }.value
         scanningClaude = false
+    }
+
+    func refreshAntigravity() async {
+        guard !scanningAGY else { return }
+        scanningAGY = true
+        await freshPrices()
+        let scan = await Task.detached(priority: .utility) { AntigravityTokenUsage.scan() }.value
+        agyDaily = scan.daily
+        agyModels = scan.models
+        scanningAGY = false
     }
 }
 

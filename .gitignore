@@ -2,3 +2,5 @@ Vendor/
 *.zip
 .DS_Store
 *.dmg
+App/Resources/ciallo/codex_ciallo_context.json
+__pycache__/

@@ -1,13 +1,33 @@
 #!/bin/zsh
-# Builds Swapdeck.app (切号) and installs it as the only copy, in /Applications. No Xcode project needed.
-# Also writes Swapdeck-<version>.zip next to this script, for sharing and for release.command.
+# Builds Swapdeck.app (切号) on main, or Swapdeck Dev.app (切号 Dev) on any other branch (e.g. dev),
+# installing into /Applications without touching the other edition. Pass --dev or --release to override.
+# Release builds also write Swapdeck-<version>.zip next to this script, for sharing and for release.command.
 set -e
 setopt null_glob
 cd "${0:A:h}"
+
+BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)
+if [[ "$1" == "--dev" ]]; then
+  DEV=1
+elif [[ "$1" == "--release" ]]; then
+  DEV=0
+elif [[ "$BRANCH" != "main" ]]; then
+  DEV=1
+else
+  DEV=0
+fi
+
 NAME=Swapdeck
+if (( DEV )); then
+  BUNDLE_NAME="Swapdeck Dev"
+  BUNDLE_ID="com.lazymice.swapdeck.dev"
+else
+  BUNDLE_NAME="Swapdeck"
+  BUNDLE_ID="com.lazymice.swapdeck"
+fi
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" App/Info.plist)
 OUT="${TMPDIR:-/tmp}/swapdeck-build"
-APP="$OUT/$NAME.app"
+APP="$OUT/$BUNDLE_NAME.app"
 
 # Sparkle (auto-update), pinned and checked, kept out of git.
 SPARKLE_VERSION=2.10.1
@@ -47,19 +67,77 @@ done
 lipo -create "$OUT/$NAME-arm64" "$OUT/$NAME-x86_64" -output "$APP/Contents/MacOS/$NAME"
 cp App/Info.plist "$APP/Contents/Info.plist"
 cp -R App/Resources/*.lproj "$APP/Contents/Resources/"
+if (( DEV )); then
+  /usr/libexec/PlistBuddy \
+    -c "Set :CFBundleIdentifier $BUNDLE_ID" \
+    -c "Set :CFBundleName \"$BUNDLE_NAME\"" \
+    -c "Set :CFBundleDisplayName \"$BUNDLE_NAME\"" \
+    -c "Set :SUEnableAutomaticChecks false" \
+    -c "Delete :SUFeedURL" \
+    -c "Add :SwapdeckDev bool true" \
+    "$APP/Contents/Info.plist"
+  cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "切号 Dev";
+"CFBundleName" = "切号 Dev";
+EOF
+  cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "Swapdeck Dev";
+"CFBundleName" = "Swapdeck Dev";
+EOF
+fi
 cp App/Resources/*Template*.png "$APP/Contents/Resources/"  # menu bar logos
 cp App/Resources/prices.json "$APP/Contents/Resources/"  # LiteLLM prices until the first download
+# Dev edition only: the Ciallo and fingerprint check scripts (copied to the data folder when the window opens).
+# The Codex context snapshot is not in the repository; a build without it takes the one already in the data folder.
+if (( DEV )); then
+  mkdir -p "$APP/Contents/Resources/ciallo"
+  cp App/Resources/ciallo/*.py App/Resources/ciallo/*.sh "$APP/Contents/Resources/ciallo/"
+  [ -f App/Resources/ciallo/codex_ciallo_context.json ] && cp App/Resources/ciallo/codex_ciallo_context.json "$APP/Contents/Resources/ciallo/"
+fi
 ditto --norsrc --noextattr Vendor/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framework"
 # The XPC services are only for sandboxed apps.
 rm -rf "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices" "$APP/Contents/Frameworks/Sparkle.framework/XPCServices"
 
+ICON_SRC="App/Resources/icon.png"
+if (( DEV )); then
+  cat > "$OUT/badge.swift" <<'SWIFT'
+import AppKit
+let args = CommandLine.arguments
+guard let src = NSImage(contentsOfFile: args[1]),
+      let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 1024, bitsPerSample: 8,
+                                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                 bytesPerRow: 0, bitsPerPixel: 0) else { exit(1) }
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+src.draw(in: NSRect(x: 0, y: 0, width: 1024, height: 1024))
+let pill = NSRect(x: 372, y: 146, width: 280, height: 86)
+NSColor(srgbRed: 0.94, green: 0.54, blue: 0.14, alpha: 1).setFill()
+NSBezierPath(roundedRect: pill, xRadius: 43, yRadius: 43).fill()
+let font = NSFont.systemFont(ofSize: 52, weight: .heavy)
+let attrs: [NSAttributedString.Key: Any] = [
+    .font: font,
+    .foregroundColor: NSColor(srgbRed: 0.055, green: 0.059, blue: 0.071, alpha: 1),
+    .kern: 3.0
+]
+let text = NSAttributedString(string: "DEV", attributes: attrs)
+let sz = text.size()
+text.draw(at: NSPoint(x: pill.midX - sz.width / 2 + 1.5, y: pill.midY - sz.height / 2))
+NSGraphicsContext.restoreGraphicsState()
+guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+try png.write(to: URL(fileURLWithPath: args[2]))
+SWIFT
+  swiftc -O -disable-sandbox -module-cache-path "$OUT/ModuleCache-arm64" "$OUT/badge.swift" -o "$OUT/badge"
+  "$OUT/badge" "$ICON_SRC" "$OUT/icon-dev.png"
+  ICON_SRC="$OUT/icon-dev.png"
+fi
+
 ICONSET="$OUT/AppIcon.iconset"; mkdir -p "$ICONSET"
 for SIZE in 16 32 128 256 512; do
-  sips -z $SIZE $SIZE App/Resources/icon.png --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
-  sips -z $((SIZE*2)) $((SIZE*2)) App/Resources/icon.png --out "$ICONSET/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
+  sips -z $SIZE $SIZE "$ICON_SRC" --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
+  sips -z $((SIZE*2)) $((SIZE*2)) "$ICON_SRC" --out "$ICONSET/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf "$ICONSET" "$OUT"/ModuleCache-* "$OUT"/zstd-* "$OUT/$NAME-arm64" "$OUT/$NAME-x86_64"
+rm -rf "$ICONSET" "$OUT"/ModuleCache-* "$OUT"/zstd-* "$OUT/$NAME-arm64" "$OUT/$NAME-x86_64" "$OUT"/badge* "$OUT"/icon-dev.png
 
 xattr -cr "$APP"  # iCloud adds Finder info, which codesign refuses
 # Ad-hoc signature, inside out: Sparkle's helpers, the framework, then the app.
@@ -70,14 +148,23 @@ codesign --force --sign - "$APP/Contents/Frameworks/Sparkle.framework"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-# Share / release archive (ditto keeps the framework's symlinks).
-rm -f ./*.zip
-ditto -c -k --keepParent --norsrc --noextattr "$APP" "./$NAME-$VERSION.zip"
+if (( DEV )); then
+  osascript -e "quit app id \"$BUNDLE_ID\"" >/dev/null 2>&1 || true
+  while pgrep -f "/Applications/Swapdeck Dev\\.app/Contents/MacOS/" >/dev/null; do sleep 0.3; done
+  rm -rf "/Applications/$BUNDLE_NAME.app"
+  ditto "$APP" "/Applications/$BUNDLE_NAME.app"
+  rm -rf "$OUT"
+  echo "完成（开发版）：/Applications/$BUNDLE_NAME.app（$VERSION Dev，分支 $BRANCH，与正式版独立共存）"
+else
+  # Share / release archive (ditto keeps the framework's symlinks).
+  rm -f "./$NAME-"*.zip
+  ditto -c -k --keepParent --norsrc --noextattr "$APP" "./$NAME-$VERSION.zip"
 
-# Only one copy on this Mac: replace the installed app (and the pre-1.1 切号.app), drop the temp build.
-for OLD in com.lazymice.swapdeck com.lazymice.qiehao; do osascript -e "quit app id \"$OLD\"" >/dev/null 2>&1 || true; done
-while pgrep -f "/Contents/MacOS/(Swapdeck|QieHao)" >/dev/null; do sleep 0.3; done
-rm -rf "/Applications/$NAME.app" "/Applications/切号.app"
-ditto "$APP" "/Applications/$NAME.app"
-rm -rf "$OUT"
-echo "完成：/Applications/$NAME.app（$VERSION）  分享：$(pwd)/$NAME-$VERSION.zip"
+  # Replace only the production app (and the pre-1.1 切号.app), leaving Swapdeck Dev.app untouched.
+  for OLD in com.lazymice.swapdeck com.lazymice.qiehao; do osascript -e "quit app id \"$OLD\"" >/dev/null 2>&1 || true; done
+  while pgrep -f "/Applications/(Swapdeck|切号)\\.app/Contents/MacOS/(Swapdeck|QieHao)" >/dev/null; do sleep 0.3; done
+  rm -rf "/Applications/$NAME.app" "/Applications/切号.app"
+  ditto "$APP" "/Applications/$NAME.app"
+  rm -rf "$OUT"
+  echo "完成：/Applications/$NAME.app（$VERSION）  分享：$(pwd)/$NAME-$VERSION.zip"
+fi

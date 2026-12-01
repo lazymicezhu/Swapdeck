@@ -1,0 +1,453 @@
+import Foundation
+import Observation
+
+/// The site owner's view of the Lazymice relay (sub2api's /api/v1/admin): server load, every upstream account's
+/// quota windows and subscription, who used what — and opening the one-account group and key a Ciallo or
+/// fingerprint check needs, which used to be done by hand on the website.
+struct ServerWindow: Hashable {
+    var utilization: Double
+    var resetsAt: Date?
+    var requests: Int
+    var tokens: Int
+    var cost: Double
+}
+
+struct ServerAccount: Identifiable, Hashable {
+    var id: Int
+    var name: String
+    var platform: String
+    var type: String
+    var status: String
+    var schedulable: Bool
+    var error: String
+    var email: String?
+    var planType: String?
+    /// The upstream subscription's end (ChatGPT's entitlement), as sub2api last read it.
+    var subscriptionExpires: Date?
+    /// The expiry the owner set on the account in sub2api.
+    var expiresAt: Date?
+    var rateLimitReset: Date?
+    var lastUsed: Date?
+    var groupIDs: [Int]
+    var fiveHour: ServerWindow?
+    var sevenDay: ServerWindow?
+    var todayRequests: Int?
+    var todayTokens: Int?
+    var todayCost: Double?
+    var inUse: Int?
+    var capacity: Int?
+
+    /// Text in the first pair of brackets of the name ("GPT(日区)-x@y" → "日区"), the label Ciallo shows.
+    var label: String {
+        for (open, close) in [("(", ")"), ("（", "）")] {
+            if let a = name.range(of: open), let b = name.range(of: close, range: a.upperBound..<name.endIndex), a.upperBound < b.lowerBound {
+                return String(name[a.upperBound..<b.lowerBound])
+            }
+        }
+        return name
+    }
+}
+
+struct ServerOverview: Hashable {
+    var healthScore: Int?
+    var cpu: Double?
+    var memoryUsedMB: Int?
+    var memoryTotalMB: Int?
+    var memoryPercent: Double?
+    var dbOK: Bool?
+    var redisOK: Bool?
+    var queueDepth: Int?
+    var qps: Double?
+    var qpsPeak: Double?
+    var tps: Double?
+    var errorRate: Double?
+    var sla: Double?
+    var ttftP50: Int?
+    var durationP50: Int?
+    var requests: Int?
+    var tokens: Int?
+}
+
+struct ServerUserRank: Identifiable, Hashable {
+    var id: Int
+    var email: String
+    var username: String
+    var cost: Double
+    var requests: Int
+    var tokens: Int
+    var display: String { username.isEmpty ? Sub2API.shortName(email) : username }
+}
+
+struct ServerRequest: Identifiable, Hashable {
+    var id: Int
+    var at: Date
+    var user: String
+    var accountID: Int
+    var model: String
+    var input: Int
+    var output: Int
+    var cached: Int
+    var cost: Double
+    var durationMs: Int?
+}
+
+@Observable @MainActor
+final class AdminStore {
+    static let shared = AdminStore()
+    /// Groups and keys this app opens for checks carry this prefix, so they can be told apart and cleaned up.
+    static let prefix = "ciallo-"
+
+    private let defaults = UserDefaults.standard
+    /// Where the admin's tokens are in `Secrets`: this store's own, or the Codex relay sign-in's when that
+    /// account is the admin (shared rather than copied, so a rotated refresh token stays valid for both).
+    private var accessKey: String { didSet { defaults.set(accessKey, forKey: "admin.accessKey") } }
+    private var refreshKey: String { didSet { defaults.set(refreshKey, forKey: "admin.refreshKey") } }
+    private static let ownAccess = "sub2api.admin", ownRefresh = "sub2api.admin-refresh"
+
+    private(set) var email: String?
+    private(set) var userID: Int?
+    private(set) var signedIn = false
+    private(set) var checking = false
+
+    private(set) var accounts: [ServerAccount] = []
+    private(set) var overview: ServerOverview?
+    private(set) var overviewNote: String?
+    private(set) var ranking: [ServerUserRank] = []
+    private(set) var rankingCost = 0.0
+    private(set) var rankingRequests = 0
+    private(set) var recent: [ServerRequest] = []
+    var rankDays = 1 { didSet { if rankDays != oldValue { Task { await loadUsers() } } } }
+    private(set) var refreshing = false
+    private(set) var refreshedAt: Date?
+    var message: String?
+
+    /// The Dev edition only: the released app has no entry to any of this and ships without the check scripts.
+    static let available = BuildInfo.isDev
+
+    private init() {
+        accessKey = defaults.string(forKey: "admin.accessKey") ?? Self.ownAccess
+        refreshKey = defaults.string(forKey: "admin.refreshKey") ?? Self.ownRefresh
+    }
+
+    // MARK: Session
+
+    /// Finds an admin session: the saved one, else a Codex relay sign-in whose account is an admin.
+    func detect() async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        if await adopt(access: accessKey, refresh: refreshKey) { return }
+        for profile in CodexStore.shared.profiles where profile.isSub2API {
+            if await adopt(access: profile.sub2apiAccount, refresh: profile.sub2apiRefreshAccount) { return }
+        }
+        signedIn = false
+    }
+
+    private func adopt(access: String, refresh: String) async -> Bool {
+        guard Secrets.get(access) != nil || Secrets.get(refresh) != nil else { return false }
+        let oldAccess = accessKey, oldRefresh = refreshKey
+        accessKey = access; refreshKey = refresh
+        if case .success(let me) = await api("user/profile"), (me["role"] as? String) == "admin" {
+            email = me["email"] as? String
+            userID = Sub2API.int(me["id"])
+            signedIn = true
+            return true
+        }
+        accessKey = oldAccess; refreshKey = oldRefresh
+        return false
+    }
+
+    enum SignInStep { case done, needsCode(String), failed(String) }
+
+    func signIn(email: String, password: String) async -> SignInStep {
+        switch await Sub2API.login(email: Sub2API.account(email), password: password) {
+        case .success(.tokens(let tokens)): return await finish(tokens)
+        case .success(.needsCode(let temp)): return .needsCode(temp)
+        case .failure(let failure): return .failed(failure.message)
+        }
+    }
+
+    func signIn(tempToken: String, code: String) async -> SignInStep {
+        switch await Sub2API.login2FA(tempToken: tempToken, code: code.trimmingCharacters(in: .whitespaces)) {
+        case .success(let tokens): return await finish(tokens)
+        case .failure(let failure): return .failed(failure.message)
+        }
+    }
+
+    private func finish(_ tokens: Sub2API.Tokens) async -> SignInStep {
+        do { try Secrets.set([Self.ownAccess: tokens.access, Self.ownRefresh: tokens.refresh]) } catch { return .failed("登录信息无法保存") }
+        if await adopt(access: Self.ownAccess, refresh: Self.ownRefresh) {
+            await refresh()
+            return .done
+        }
+        try? Secrets.set([Self.ownAccess: nil, Self.ownRefresh: nil])
+        return .failed("这个账号不是站点管理员。")
+    }
+
+    func signOut() {
+        // A Codex relay sign-in is left alone; only this store's own tokens are removed.
+        try? Secrets.set([Self.ownAccess: nil, Self.ownRefresh: nil])
+        accessKey = Self.ownAccess; refreshKey = Self.ownRefresh
+        signedIn = false; email = nil; userID = nil
+        accounts = []; overview = nil; ranking = []; recent = []
+    }
+
+    /// An authorized call; an expired access token is renewed once.
+    func api(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: [String: Any]? = nil) async -> Result<[String: Any], Sub2API.Failure> {
+        let expired = Sub2API.Failure(status: 401, message: "登录已失效，请重新登录。")
+        if let token = Secrets.get(accessKey) {
+            let result = await Sub2API.call(path, method: method, query: query, body: body, token: token)
+            guard case .failure(let failure) = result, failure.status == 401 else { return result }
+        }
+        guard let refresh = Secrets.get(refreshKey), case .success(let renewed) = await Sub2API.refresh(refresh) else { return .failure(expired) }
+        try? Secrets.set([accessKey: renewed.access, refreshKey: renewed.refresh ?? refresh])
+        return await Sub2API.call(path, method: method, query: query, body: body, token: renewed.access)
+    }
+
+    // MARK: Reading
+
+    func refresh() async {
+        guard signedIn, !refreshing else { return }
+        refreshing = true
+        message = nil
+        defer { refreshing = false; refreshedAt = Date() }
+        async let a: Void = loadAccounts()
+        async let b: Void = loadOverview()
+        async let c: Void = loadUsers()
+        _ = await (a, b, c)
+    }
+
+    private func loadAccounts() async {
+        var rows: [[String: Any]] = []
+        for page in 1...10 {
+            let query = [URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "page_size", value: "100")]
+            switch await api("admin/accounts", query: query) {
+            case .success(let data):
+                let items = Sub2API.list(data)
+                rows += items
+                if items.count < 100 { break } else { continue }
+            case .failure(let failure):
+                message = "读取账号失败：\(failure.message)"
+                return
+            }
+            break
+        }
+        var list = rows.compactMap(Self.account)
+        let ids = list.map(\.id)
+        async let usage = api("admin/accounts/usage/batch", body: ["account_ids": ids])
+        async let today = api("admin/accounts/today-stats/batch", body: ["account_ids": ids])
+        async let busy = api("admin/ops/concurrency")
+        let usageMap = (try? await usage.get())?["usage"] as? [String: Any] ?? [:]
+        let todayMap = (try? await today.get())?["stats"] as? [String: Any] ?? [:]
+        let busyMap = (try? await busy.get())?["account"] as? [String: Any] ?? [:]
+        for i in list.indices {
+            let key = String(list[i].id)
+            if let info = usageMap[key] as? [String: Any] {
+                list[i].fiveHour = Self.window(info["five_hour"])
+                list[i].sevenDay = Self.window(info["seven_day"])
+            }
+            if let stats = todayMap[key] as? [String: Any] {
+                list[i].todayRequests = Sub2API.int(stats["requests"])
+                list[i].todayTokens = Sub2API.int(stats["tokens"])
+                list[i].todayCost = Sub2API.number(stats["cost"])
+            }
+            if let load = busyMap[key] as? [String: Any] {
+                list[i].inUse = Sub2API.int(load["current_in_use"])
+                list[i].capacity = Sub2API.int(load["max_capacity"])
+            }
+        }
+        accounts = list
+    }
+
+    private func loadOverview() async {
+        switch await api("admin/ops/dashboard/overview") {
+        case .success(let data):
+            let system = data["system_metrics"] as? [String: Any] ?? [:]
+            let qps = data["qps"] as? [String: Any] ?? [:]
+            overview = ServerOverview(
+                healthScore: Sub2API.int(data["health_score"]),
+                cpu: Sub2API.number(system["cpu_usage_percent"]),
+                memoryUsedMB: Sub2API.int(system["memory_used_mb"]), memoryTotalMB: Sub2API.int(system["memory_total_mb"]),
+                memoryPercent: Sub2API.number(system["memory_usage_percent"]),
+                dbOK: system["db_ok"] as? Bool, redisOK: system["redis_ok"] as? Bool,
+                queueDepth: Sub2API.int(system["concurrency_queue_depth"]),
+                qps: Sub2API.number(qps["current"]), qpsPeak: Sub2API.number(qps["peak"]),
+                tps: Sub2API.number((data["tps"] as? [String: Any])?["current"]),
+                errorRate: Sub2API.number(data["error_rate"]), sla: Sub2API.number(data["sla"]),
+                ttftP50: Sub2API.int((data["ttft"] as? [String: Any])?["p50_ms"]),
+                durationP50: Sub2API.int((data["duration"] as? [String: Any])?["p50_ms"]),
+                requests: Sub2API.int(data["request_count_total"]), tokens: Sub2API.int(data["token_consumed"]))
+            overviewNote = nil
+        case .failure(let failure):
+            overview = nil
+            overviewNote = "读不到服务器负载（\(failure.message)）。需要在 sub2api 里开启运维监控。"
+        }
+    }
+
+    func loadUsers() async {
+        guard signedIn else { return }
+        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
+        let end = Date(), start = Calendar.current.date(byAdding: .day, value: -(rankDays - 1), to: end) ?? end
+        let range = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
+                     URLQueryItem(name: "timezone", value: TimeZone.current.identifier)]
+        async let rank = api("admin/dashboard/users-ranking", query: range + [URLQueryItem(name: "limit", value: "30")])
+        async let logs = api("admin/usage", query: [URLQueryItem(name: "page", value: "1"), URLQueryItem(name: "page_size", value: "40"),
+                                                    URLQueryItem(name: "timezone", value: TimeZone.current.identifier)])
+        if case .success(let data) = await rank {
+            ranking = (data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
+                guard let id = Sub2API.int(row["user_id"]) else { return nil }
+                return ServerUserRank(id: id, email: row["email"] as? String ?? "", username: row["username"] as? String ?? "",
+                                      cost: Sub2API.number(row["actual_cost"]) ?? 0, requests: Sub2API.int(row["requests"]) ?? 0,
+                                      tokens: Sub2API.int(row["tokens"]) ?? 0)
+            }
+            rankingCost = Sub2API.number(data["total_actual_cost"]) ?? 0
+            rankingRequests = Sub2API.int(data["total_requests"]) ?? 0
+        }
+        if case .success(let data) = await logs {
+            recent = Sub2API.list(data).compactMap { row in
+                guard let id = Sub2API.int(row["id"]), let at = Self.date(row["created_at"]) else { return nil }
+                let user = row["user"] as? [String: Any]
+                let name = (user?["username"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Sub2API.shortName(user?["email"] as? String ?? "#\(Sub2API.int(row["user_id"]) ?? 0)")
+                return ServerRequest(id: id, at: at, user: name, accountID: Sub2API.int(row["account_id"]) ?? 0, model: row["model"] as? String ?? "—",
+                                     input: Sub2API.int(row["input_tokens"]) ?? 0, output: Sub2API.int(row["output_tokens"]) ?? 0,
+                                     cached: Sub2API.int(row["cache_read_tokens"]) ?? 0,
+                                     cost: Sub2API.number(row["actual_cost"]) ?? Sub2API.number(row["total_cost"]) ?? 0,
+                                     durationMs: Sub2API.int(row["duration_ms"]))
+            }
+        }
+    }
+
+    // MARK: Parsing
+
+    /// Only the fields shown are taken: the row's `credentials` also holds the account's tokens, which are not kept.
+    private static func account(_ row: [String: Any]) -> ServerAccount? {
+        guard let id = Sub2API.int(row["id"]) else { return nil }
+        let credentials = row["credentials"] as? [String: Any] ?? [:]
+        func text(_ value: Any?) -> String? { (value as? String).flatMap { $0.isEmpty ? nil : $0 } }
+        return ServerAccount(
+            id: id, name: row["name"] as? String ?? "#\(id)", platform: row["platform"] as? String ?? "", type: row["type"] as? String ?? "",
+            status: row["status"] as? String ?? "", schedulable: row["schedulable"] as? Bool ?? true, error: row["error_message"] as? String ?? "",
+            email: text(credentials["email"]) ?? text(row["parent_email"]),
+            planType: text(credentials["plan_type"]) ?? text(row["parent_plan_type"]),
+            subscriptionExpires: date(credentials["subscription_expires_at"]) ?? date(row["parent_subscription_expires_at"]),
+            expiresAt: date(row["expires_at"]), rateLimitReset: date(row["rate_limit_reset_at"]), lastUsed: date(row["last_used_at"]),
+            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int))
+    }
+
+    private static func window(_ value: Any?) -> ServerWindow? {
+        guard let w = value as? [String: Any] else { return nil }
+        let stats = w["window_stats"] as? [String: Any] ?? [:]
+        return ServerWindow(utilization: Sub2API.number(w["utilization"]) ?? 0, resetsAt: date(w["resets_at"]),
+                            requests: Sub2API.int(stats["requests"]) ?? 0, tokens: Sub2API.int(stats["tokens"]) ?? 0,
+                            cost: Sub2API.number(stats["cost"]) ?? 0)
+    }
+
+    private static let isoPlain = ISO8601DateFormatter()
+    private static let isoFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+
+    /// An RFC 3339 string, or Unix seconds.
+    static func date(_ value: Any?) -> Date? {
+        if let s = value as? String, !s.isEmpty {
+            if let d = isoFraction.date(from: s) ?? isoPlain.date(from: s) { return d }
+            if let n = Double(s), n > 0 { return Date(timeIntervalSince1970: n) }
+            return nil
+        }
+        if let n = Sub2API.number(value), n > 0 { return Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n) }
+        return nil
+    }
+
+    // MARK: Check keys
+
+    /// The key that reaches only this account: an exclusive group holding just it, open to the admin, and a key
+    /// in that group — found if they exist, made if not. Requests with the key go through the gateway like any
+    /// user's, so a check sees what users see.
+    func checkKey(for account: ServerAccount) async -> Result<String, Sub2API.Failure> {
+        let name = Self.prefix + String(account.id)
+        func fail(_ step: String, _ failure: Sub2API.Failure) -> Result<String, Sub2API.Failure> {
+            .failure(Sub2API.Failure(status: failure.status, message: "\(step)失败：\(failure.message)"))
+        }
+        // 1. The group.
+        var groupID: Int?
+        switch await api("admin/groups/all") {
+        case .success(let data): groupID = Sub2API.list(data).first { $0["name"] as? String == name }.flatMap { Sub2API.int($0["id"]) }
+        case .failure(let failure): return fail("读取分组", failure)
+        }
+        if groupID == nil {
+            let body: [String: Any] = ["name": name, "description": "切号检测专用：只含账号 \(account.name)", "platform": account.platform,
+                                       "rate_multiplier": 1, "is_exclusive": true, "subscription_type": "standard"]
+            switch await api("admin/groups", body: body) {
+            case .success(let data): groupID = Sub2API.int(data["id"])
+            case .failure(let failure): return fail("创建分组", failure)
+            }
+        }
+        guard let groupID else { return .failure(Sub2API.Failure(message: "创建分组的响应无法解析")) }
+        // 2. The account in it, keeping the groups it already serves.
+        switch await api("admin/accounts/\(account.id)") {
+        case .success(let data):
+            let current = (data["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int)
+            if !current.contains(groupID) {
+                if case .failure(let failure) = await api("admin/accounts/\(account.id)", method: "PUT", body: ["group_ids": current + [groupID]]) {
+                    return fail("把账号加入分组", failure)
+                }
+            }
+        case .failure(let failure): return fail("读取账号", failure)
+        }
+        // 3. The admin allowed to open keys in it.
+        switch await api("user/profile") {
+        case .success(let me):
+            let allowed = (me["allowed_groups"] as? [Any] ?? []).compactMap(Sub2API.int)
+            if !allowed.contains(groupID), let id = Sub2API.int(me["id"]) {
+                if case .failure(let failure) = await api("admin/users/\(id)", method: "PUT", body: ["allowed_groups": allowed + [groupID]]) {
+                    return fail("授权分组", failure)
+                }
+            }
+        case .failure(let failure): return fail("读取登录信息", failure)
+        }
+        // 4. The key.
+        for item in await ownKeys() where item["name"] as? String == name && Sub2API.int(item["group_id"]) == groupID
+            && (item["status"] as? String ?? "active") == "active" {
+            if let key = item["key"] as? String, !key.contains("*") { return .success(key) }
+        }
+        switch await api("keys", body: ["name": name, "group_id": groupID]) {
+        case .success(let item):
+            guard let key = item["key"] as? String else { return .failure(Sub2API.Failure(message: "创建 Key 的响应无法解析")) }
+            return .success(key)
+        case .failure(let failure): return fail("创建 Key", failure)
+        }
+    }
+
+    private func ownKeys() async -> [[String: Any]] {
+        var all: [[String: Any]] = []
+        for page in 1...10 {
+            guard case .success(let data) = await api("keys", query: [URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "page_size", value: "100")]) else { break }
+            let items = Sub2API.list(data)
+            all += items
+            if items.count < 100 { break }
+        }
+        return all
+    }
+
+    /// Removes every key and group this app opened for checks. Returns the removed keys, so they can be dropped
+    /// from the local list, and what could not be removed.
+    func removeCheckKeys() async -> (keys: Set<String>, failures: [String]) {
+        var removed = Set<String>(), failures: [String] = []
+        for item in await ownKeys() where (item["name"] as? String ?? "").hasPrefix(Self.prefix) {
+            guard let id = Sub2API.int(item["id"]) else { continue }
+            switch await api("keys/\(id)", method: "DELETE") {
+            case .success: if let key = item["key"] as? String { removed.insert(key) }
+            case .failure(let failure): failures.append("Key \(item["name"] as? String ?? ""): \(failure.message)")
+            }
+        }
+        if case .success(let data) = await api("admin/groups/all") {
+            for group in Sub2API.list(data) where (group["name"] as? String ?? "").hasPrefix(Self.prefix) {
+                guard let id = Sub2API.int(group["id"]) else { continue }
+                if case .failure(let failure) = await api("admin/groups/\(id)", method: "DELETE") {
+                    failures.append("分组 \(group["name"] as? String ?? ""): \(failure.message)")
+                }
+            }
+        }
+        return (removed, failures)
+    }
+}

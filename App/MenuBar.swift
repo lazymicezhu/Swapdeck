@@ -86,8 +86,10 @@ final class MenuBarController: NSObject {
 
         guard let item, let button = item.button else { return }
         guard !segments.isEmpty else { item.isVisible = false; return }
+        let label = names.joined(separator: "，")
         button.image = Self.image(segments)
-        button.setAccessibilityLabel(names.joined(separator: "，"))
+        button.toolTip = BuildInfo.isDev ? "切号 Dev · \(label)" : label
+        button.setAccessibilityLabel(button.toolTip)
         item.isVisible = true
     }
 

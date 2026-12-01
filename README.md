@@ -21,6 +21,8 @@ Windows 10/11 x64 用户可直接[下载 Swapdeck 安装程序](https://github.c
 
 ## 开发
 
-- 构建并安装到本机：`./build.command`（会下载固定版本的 [Sparkle](https://sparkle-project.org) 到 `Vendor/`，并校验哈希）。
-- 只打安装包：`./dmg.command`（把已安装的应用做成带安装说明的 dmg）。
-- 发布新版本：`./release.command 1.2.0 "更新说明"`。需要本机有 Sparkle 签名私钥。
+- 正式版（`main` 分支）构建并安装到 `/Applications/Swapdeck.app`：`./build.command`（会下载固定版本的 [Sparkle](https://sparkle-project.org) 到 `Vendor/`，并校验哈希）。
+- 开发者版（`dev` 等非 `main` 分支，或传入 `--dev`）构建并安装到 `/Applications/Swapdeck Dev.app`（显示为「切号 Dev」，独立 Bundle ID、不检查线上更新，与正式版互不覆盖）：`./build.command`。
+- AGY 标签页通过本机运行的 Antigravity `language_server` 探测 Gemini 与 Claude / GPT 模型的 5 小时及 7 天额度。
+- 只打安装包：`./dmg.command`（把已安装的正式版应用做成带安装说明的 dmg）。
+- 发布新版本（仅限 `main` 分支）：`./release.command 1.2.0 "更新说明"`。需要本机有 Sparkle 签名私钥。

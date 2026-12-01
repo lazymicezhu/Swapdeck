@@ -131,15 +131,16 @@ enum Sub2API {
     // MARK: Transport
 
     /// `/api/v1/<path>`; unwraps sub2api's `{code, message, data}` and turns its message into the error shown.
-    private static func call(_ path: String, query: [URLQueryItem]? = nil, body: [String: Any]? = nil, token: String? = nil) async -> Result<[String: Any], Failure> {
+    static func call(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: [String: Any]? = nil, token: String? = nil) async -> Result<[String: Any], Failure> {
         var components = URLComponents(url: site.appendingPathComponent("api/v1/" + path), resolvingAgainstBaseURL: false)!
         components.queryItems = query
         var request = URLRequest(url: components.url!)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let method { request.httpMethod = method }
         if let body {
-            request.httpMethod = "POST"
+            request.httpMethod = method ?? "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
@@ -175,16 +176,16 @@ enum Sub2API {
     ]
 
     /// A paginated `{items: […]}` or a bare array.
-    private static func list(_ data: [String: Any]) -> [[String: Any]] { data["items"] as? [[String: Any]] ?? [] }
+    static func list(_ data: [String: Any]) -> [[String: Any]] { data["items"] as? [[String: Any]] ?? [] }
 
-    private static func int(_ value: Any?) -> Int? {
+    static func int(_ value: Any?) -> Int? {
         if let i = value as? Int { return i }
         if let d = value as? Double { return Int(d) }
         if let s = value as? String { return Int(s) }
         return nil
     }
 
-    private static func number(_ value: Any?) -> Double? {
+    static func number(_ value: Any?) -> Double? {
         if let d = value as? Double { return d }
         if let i = value as? Int { return Double(i) }
         if let s = value as? String { return Double(s) }

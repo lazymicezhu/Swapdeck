@@ -9,6 +9,8 @@ struct ClaudeProvider: Codable, Hashable, Identifiable {
     var baseURL = ""
     /// Yuan paid for one unit of the relay's credit, to show balances in ¥ (zzq.si 7, corecode 1).
     var cnyPerUnit = 1.0
+    /// A subscription kept only for its spend record (no relay to ask for quota windows): 用量 labels it 订阅.
+    var subscription: Bool?
 
     var keyAccount: String { "claude.key.\(id.uuidString)" }
     /// Optional new-api system access token, for spend per day.

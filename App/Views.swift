@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 enum SwitcherTab: String, CaseIterable, Identifiable {
-    case claude = "Claude", codex = "Codex", usage = "用量"
+    case claude = "Claude", codex = "Codex", agy = "AGY", usage = "用量"
     var id: Self { self }
 }
 
@@ -11,25 +11,42 @@ enum SwitcherTab: String, CaseIterable, Identifiable {
 struct SwitcherView: View {
     // Read once, then kept in view state: a launch argument (-switcher.tab, used for screenshots) outranks saved
     // defaults, so reading it on every redraw would pin the tab and make the switch unclickable.
-    @State private var tab = UserDefaults.standard.string(forKey: "switcher.tab") ?? SwitcherTab.claude.rawValue
+    @State private var tab: String = {
+        let saved = UserDefaults.standard.string(forKey: "switcher.tab")
+        if saved == "Gemini" { return SwitcherTab.agy.rawValue }
+        return saved ?? SwitcherTab.claude.rawValue
+    }()
     @State private var showSettings = false
     private var claude = ClaudeStore.shared
     private var codex = CodexStore.shared
+    private var antigravity = AntigravityStore.shared
 
     private var isCodex: Bool { tab == SwitcherTab.codex.rawValue }
+    private var isAGY: Bool { tab == SwitcherTab.agy.rawValue }
     private var isUsage: Bool { tab == SwitcherTab.usage.rawValue }
-    private var refreshing: Bool { isUsage ? codex.refreshing || claude.refreshing : isCodex ? codex.refreshing : claude.refreshing }
-    private var refreshedAt: Date? { isUsage ? claude.refreshedAt : isCodex ? codex.refreshedAt : claude.refreshedAt }
+    private var refreshing: Bool {
+        if isUsage { return codex.refreshing || claude.refreshing }
+        if isAGY { return antigravity.refreshing }
+        return isCodex ? codex.refreshing : claude.refreshing
+    }
+    private var refreshedAt: Date? {
+        if isUsage { return claude.refreshedAt }
+        if isAGY { return antigravity.refreshedAt }
+        return isCodex ? codex.refreshedAt : claude.refreshedAt
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             titleBar
             Group {
-                if isUsage { UsagePage() } else if isCodex { CodexCase() } else { ClaudeCase() }
+                if isUsage { UsagePage() }
+                else if isAGY { AGYCase() }
+                else if isCodex { CodexCase() }
+                else { ClaudeCase() }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .overlay(alignment: .bottom) { Toast(message: isUsage ? nil : isCodex ? codex.message : claude.message) }
+        .overlay(alignment: .bottom) { Toast(message: isUsage || isAGY ? nil : isCodex ? codex.message : claude.message) }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Palette.window)
         .ignoresSafeArea(.container, edges: .top)
@@ -49,7 +66,7 @@ struct SwitcherView: View {
                         Text(item.rawValue)
                             .font(.system(size: 12.5, weight: on ? .semibold : .regular))
                             .foregroundStyle(on ? Palette.inkText : Color.secondary)
-                            .padding(.horizontal, 14).padding(.vertical, 5)
+                            .padding(.horizontal, 11).padding(.vertical, 5)
                             .background(Capsule().fill(on ? Palette.ink : Color.clear))
                             .contentShape(Capsule())
                     }
@@ -60,8 +77,16 @@ struct SwitcherView: View {
             HStack(spacing: 2) {
                 ToolButton(symbol: "arrow.clockwise", help: refreshedAt.map { "刷新（上次 \(Fmt.time($0))）" } ?? "刷新", busy: refreshing) {
                     Task {
-                        if isUsage { async let a: Void = claude.refreshAll(); async let b: Void = codex.refreshAll(); _ = await (a, b) }
-                        else if isCodex { await codex.refreshAll() } else { await claude.refreshAll() }
+                        if isUsage {
+                            async let a: Void = claude.refreshAll()
+                            async let b: Void = codex.refreshAll()
+                            async let c: Void = antigravity.refreshAll()
+                            async let d: Void = UsageStore.shared.refreshAntigravity()
+                            _ = await (a, b, c, d)
+                        }
+                        else if isAGY { await antigravity.refreshAll() }
+                        else if isCodex { await codex.refreshAll() }
+                        else { await claude.refreshAll() }
                     }
                 }
                 ToolButton(symbol: "gearshape", help: "设置") { showSettings = true }
@@ -123,8 +148,15 @@ private struct ToolButton: View {
 
 /// What a card shows, independent of whether it is in front or stacked.
 private struct CardModel: Identifiable {
+    struct QuotaGroup {
+        let title: String
+        let models: String?
+        let five: CodexWindow?
+        let week: CodexWindow?
+    }
     enum Body {
         case quota(plan: String?, five: CodexWindow?, week: CodexWindow?, credits: String?)
+        case groupedQuota(plan: String?, groups: [QuotaGroup])
         case balance(host: String, amount: String?)
     }
     let id: UUID
@@ -134,6 +166,7 @@ private struct CardModel: Identifiable {
     let note: String?         // error or "读取中"
     /// Last 30 days: yuan for a relay, tokens for a ChatGPT account. Shown on the front card only.
     var usage: UsageSeries? = nil
+    var status: String? = "使用中"
 }
 
 /// The front card: fully open, ink coloured.
@@ -144,24 +177,18 @@ private struct FrontCard: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("\(card.kind)  使用中").font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
+                    Text([card.kind, card.status].compactMap { $0 }.joined(separator: "  "))
+                        .font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
                     Text(card.title).font(.system(size: 16, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
-                if case .quota(let plan, let five, let week, let credits) = card.body {
-                    // A used-up window takes the plan's place with the time it comes back.
-                    if let back = [five, week].compactMap({ $0 }).filter(\.exhausted).map(\.resetAt).min() {
-                        Text("\(ResetText.moment(back)) 恢复").font(.system(size: 11)).monospacedDigit()
-                            .foregroundStyle(Palette.alarm)
-                            .padding(.horizontal, 9).padding(.vertical, 3)
-                            .background(Capsule().fill(Palette.alarm.opacity(0.16)))
-                            .help(ResetText.detail(back))
-                    } else if let plan {
-                        Text(plan).font(.system(size: 11))
-                            .padding(.horizontal, 9).padding(.vertical, 2)
-                            .overlay(Capsule().strokeBorder(Palette.inkText.opacity(0.28)))
-                            .help(credits.map { "Credits：\($0)" } ?? "")
-                    }
+                switch card.body {
+                case .quota(let plan, let five, let week, let credits):
+                    badge(plan: plan, windows: [five, week], helpText: credits.map { "Credits：\($0)" } ?? "")
+                case .groupedQuota(let plan, let groups):
+                    badge(plan: plan, windows: groups.flatMap { [$0.five, $0.week] }, helpText: "")
+                case .balance:
+                    EmptyView()
                 }
             }
             switch card.body {
@@ -178,6 +205,29 @@ private struct FrontCard: View {
                     }
                     .font(.system(size: 11.5))
                     .padding(.top, 18)
+                }
+            case .groupedQuota(_, let groups):
+                ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                    VStack(alignment: .leading, spacing: 0) {
+                        if index > 0 {
+                            Rectangle()
+                                .fill(Palette.inkText.opacity(0.08))
+                                .frame(height: 1)
+                                .padding(.top, 16)
+                        }
+                        Text(group.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Palette.inkText.opacity(0.85))
+                            .padding(.top, index == 0 ? 18 : 14)
+                        let both = group.five == nil && group.week == nil
+                        if both || group.five != nil {
+                            Meter(label: "5 小时", window: group.five).padding(.top, 10)
+                        }
+                        if both || group.week != nil {
+                            Meter(label: "7 天", window: group.week).padding(.top, group.five == nil && !both ? 10 : 12)
+                        }
+                    }
+                    .help(group.models ?? "")
                 }
             case .balance(_, let amount):
                 HStack(alignment: .lastTextBaseline) {
@@ -200,6 +250,23 @@ private struct FrontCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Palette.ink))
         .shadow(color: .black.opacity(0.22), radius: 15, y: 8)
+    }
+
+    @ViewBuilder
+    private func badge(plan: String?, windows: [CodexWindow?], helpText: String) -> some View {
+        // A used-up window takes the plan's place with the time it comes back.
+        if let back = windows.compactMap({ $0 }).filter(\.exhausted).map(\.resetAt).min() {
+            Text("\(ResetText.moment(back)) 恢复").font(.system(size: 11)).monospacedDigit()
+                .foregroundStyle(Palette.alarm)
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(Capsule().fill(Palette.alarm.opacity(0.16)))
+                .help(ResetText.detail(back))
+        } else if let plan {
+            Text(plan).font(.system(size: 11))
+                .padding(.horizontal, 9).padding(.vertical, 2)
+                .overlay(Capsule().strokeBorder(Palette.inkText.opacity(0.28)))
+                .help(helpText)
+        }
     }
 }
 
@@ -440,7 +507,12 @@ private struct BackCard: View {
         .shadow(color: .black.opacity(0.07), radius: 8, y: 4)
     }
 
-    private var isQuota: Bool { if case .quota = card.body { return true } else { return false } }
+    private var isQuota: Bool {
+        switch card.body {
+        case .quota, .groupedQuota: return true
+        case .balance: return false
+        }
+    }
 
     private func quotaHelp(five: CodexWindow?, week: CodexWindow?) -> String {
         func line(_ label: String, _ window: CodexWindow?) -> String? {
@@ -785,12 +857,62 @@ private struct CodexCase: View {
     }
 }
 
+// MARK: AGY
+
+private struct AGYCase: View {
+    @Bindable var store = AntigravityStore.shared
+    private static let cardID = UUID()
+
+    var body: some View {
+        CaseLayout {
+            if let status = store.status {
+                FrontCard(card: CardModel(
+                    id: Self.cardID,
+                    kind: "Antigravity",
+                    title: status.email ?? "Antigravity",
+                    body: .groupedQuota(
+                        plan: status.plan,
+                        groups: status.groups.map {
+                            CardModel.QuotaGroup(title: $0.name, models: $0.models, five: fresh($0.fiveHour), week: fresh($0.week))
+                        }
+                    ),
+                    note: store.live ? nil : "\(store.error ?? "未连接") · 显示 \(Fmt.time(status.readAt)) 的数据",
+                    status: store.live ? "使用中" : "未连接"
+                ))
+            } else {
+                VStack(spacing: 8) {
+                    Text("打开 Antigravity 后，这里会显示 Gemini 和 Claude / GPT 的 5 小时 / 7 天额度。")
+                        .multilineTextAlignment(.center)
+                        .font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    if let error = store.error {
+                        Text(error)
+                            .multilineTextAlignment(.center)
+                            .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 80)
+            }
+        } footer: {
+            EmptyView()
+        }
+    }
+
+    private func fresh(_ window: CodexWindow?) -> CodexWindow? {
+        guard let window else { return nil }
+        if window.resetAt <= Date() {
+            return CodexWindow(usedPercent: 0, seconds: window.seconds, resetAt: window.resetAt)
+        }
+        return window
+    }
+}
+
 // MARK: Settings
 
 private struct SettingsSheet: View {
     @Bindable var prefs = Prefs.shared
     @Bindable var codex = CodexStore.shared
-    @State private var autoCheck = Updates.shared.updater.automaticallyChecksForUpdates
+    @State private var autoCheck = Updates.shared.automaticallyChecksForUpdates
     @Environment(\.dismiss) private var dismiss
 
     private var version: String {
@@ -801,13 +923,25 @@ private struct SettingsSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("更新") {
-                    Toggle("自动检查更新", isOn: $autoCheck)
-                        .onChange(of: autoCheck) { _, on in Updates.shared.updater.automaticallyChecksForUpdates = on }
-                    LabeledContent("当前版本") {
-                        HStack {
-                            Text(version).foregroundStyle(.secondary).monospacedDigit()
-                            Button("检查更新") { Updates.shared.checkForUpdates(nil) }
+                if BuildInfo.isDev {
+                    Section {
+                        LabeledContent("当前版本") {
+                            Text("\(version) · 开发版").foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    } header: {
+                        Text("版本")
+                    } footer: {
+                        Text("本机开发者版与正式版独立共存，不检查或接收线上更新。").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section("更新") {
+                        Toggle("自动检查更新", isOn: $autoCheck)
+                            .onChange(of: autoCheck) { _, on in Updates.shared.automaticallyChecksForUpdates = on }
+                        LabeledContent("当前版本") {
+                            HStack {
+                                Text(version).foregroundStyle(.secondary).monospacedDigit()
+                                Button("检查更新") { Updates.shared.checkForUpdates(nil) }
+                            }
                         }
                     }
                 }

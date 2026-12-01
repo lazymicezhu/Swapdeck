@@ -27,15 +27,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if CommandLine.arguments.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
             ClaudeStore.shared.activate()
             CodexStore.shared.activate()
+            AntigravityStore.shared.activate()
             WindowManager.shared.showMain()
             MenuBarController.shared.start()
             Updates.shared.start()
             let center = NSWorkspace.shared.notificationCenter
             center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { ClaudeStore.shared.deactivate(); CodexStore.shared.deactivate() }
+                MainActor.assumeIsolated {
+                    ClaudeStore.shared.deactivate()
+                    CodexStore.shared.deactivate()
+                    AntigravityStore.shared.deactivate()
+                }
             }
             center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { ClaudeStore.shared.activate(); CodexStore.shared.activate() }
+                MainActor.assumeIsolated {
+                    ClaudeStore.shared.activate()
+                    CodexStore.shared.activate()
+                    AntigravityStore.shared.activate()
+                }
             }
         }
     }
@@ -100,7 +109,7 @@ final class WindowManager {
             // The whole frame, title bar included (the content runs under it), is this size.
             window.minSize = size
             window.maxSize = size
-            window.title = "切号"
+            window.title = BuildInfo.appName
             // The view draws its own title row (tab switch and tools); the system title stays for Mission Control.
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
@@ -135,15 +144,18 @@ enum MainMenu {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于切号", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(withTitle: "检查更新…", action: #selector(Updates.checkForUpdates(_:)), keyEquivalent: "").target = Updates.shared
+        let name = BuildInfo.appName
+        appMenu.addItem(withTitle: "关于\(name)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        if !BuildInfo.isDev {
+            appMenu.addItem(withTitle: "检查更新…", action: #selector(Updates.checkForUpdates(_:)), keyEquivalent: "").target = Updates.shared
+        }
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏切号", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏\(name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let others = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         others.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出切号", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出\(name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
 
@@ -162,7 +174,12 @@ enum MainMenu {
 
         let windowItem = NSMenuItem()
         let windowMenu = NSMenu(title: "窗口")
-        windowMenu.addItem(withTitle: "切号", action: #selector(MenuTarget.showMain), keyEquivalent: "0").target = MenuTarget.shared
+        windowMenu.addItem(withTitle: name, action: #selector(MenuTarget.showMain), keyEquivalent: "0").target = MenuTarget.shared
+        if AdminStore.available {
+            // Dev edition only: Ciallo and fingerprint checks, and the server overview.
+            windowMenu.addItem(withTitle: "Ciallo 检测", action: #selector(MenuTarget.showCiallo), keyEquivalent: "9").target = MenuTarget.shared
+            windowMenu.addItem(withTitle: "服务器", action: #selector(MenuTarget.showServer), keyEquivalent: "8").target = MenuTarget.shared
+        }
         windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowItem.submenu = windowMenu
@@ -175,13 +192,24 @@ enum MainMenu {
 final class MenuTarget: NSObject {
     static let shared = MenuTarget()
     @objc func showMain() { MainActor.assumeIsolated { WindowManager.shared.showMain() } }
+    @objc func showCiallo() { MainActor.assumeIsolated { if AdminStore.available { CialloWindow.shared.show(tab: .bench) } } }
+    @objc func showServer() { MainActor.assumeIsolated { if AdminStore.available { CialloWindow.shared.show(tab: .server) } } }
 }
 
 /// Before 1.1 the app was com.lazymice.qiehao; carry its window and toggle settings over once.
+/// Swapdeck Dev also seeds its initial non-Sparkle preferences from com.lazymice.swapdeck once.
 @MainActor
 enum LegacyPrefs {
     static func migrateOnce() {
         let defaults = UserDefaults.standard
+        if BuildInfo.isDev, !defaults.bool(forKey: "migrated.prod") {
+            defaults.set(true, forKey: "migrated.prod")
+            if let prod = defaults.persistentDomain(forName: "com.lazymice.swapdeck") {
+                for (key, value) in prod where !key.hasPrefix("SU") && !key.hasPrefix("NSWindow Frame") && defaults.object(forKey: key) == nil {
+                    defaults.set(value, forKey: key)
+                }
+            }
+        }
         guard !defaults.bool(forKey: "migrated.qiehao") else { return }
         defaults.set(true, forKey: "migrated.qiehao")
         guard let old = defaults.persistentDomain(forName: "com.lazymice.qiehao") else { return }
