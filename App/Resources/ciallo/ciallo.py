@@ -26,6 +26,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -118,6 +119,69 @@ def save_accounts(accounts):
     cfg["accounts"] = clean
     write_json(CONFIG_PATH, cfg, private=True)
     return clean
+
+
+def rename_accounts(renames):
+    """服务器上的账号改了名：把 Key、历史、指纹记录和人工标记里的旧名字换成新名字。
+    renames 是 {旧名: {"name": 新名, "label": 新标签}}。改之前各留一份 .bak-rename。"""
+    renames = {old: v for old, v in renames.items() if v.get("name") and v["name"] != old}
+    if not renames:
+        return 0
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+
+    def backup(path):
+        if path.exists():
+            shutil.copy2(path, path.with_name(f"{path.name}.bak-rename-{stamp}"))
+
+    count = 0
+    cfg = read_config_raw()
+    backup(CONFIG_PATH)
+    kept, taken = [], {a.get("name") for a in cfg.get("accounts", []) if a.get("name") not in renames}
+    for a in cfg.get("accounts", []):
+        to = renames.get(a.get("name"))
+        if to:
+            if to["name"] in taken:  # 新名字下已经有 Key 了：旧的这条不要
+                continue
+            taken.add(to["name"])
+            a = {**a, "name": to["name"], "label": to.get("label") or a.get("label", "")}
+            count += 1
+        kept.append(a)
+    cfg["accounts"] = kept
+    write_json(CONFIG_PATH, cfg, private=True)
+    os.chmod(CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.bak-rename-{stamp}"), 0o600)
+
+    for path in (HISTORY_PATH, HERE / "fingerprint.jsonl"):
+        if not path.exists():
+            continue
+        lines, changed = [], False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except Exception:
+                lines.append(line)
+                continue
+            to = renames.get(r.get("account"))
+            if to:
+                r["account"] = to["name"]
+                if "label" in r and to.get("label"):
+                    r["label"] = to["label"]
+                line, changed = json.dumps(r, ensure_ascii=False), True
+            lines.append(line)
+        if changed:
+            backup(path)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+
+    marks, moved = read_marks(), {}
+    for key, value in marks.items():
+        when, _, account = key.partition("|")
+        to = renames.get(account)
+        moved[mark_key(when, to["name"]) if to else key] = value
+    if moved != marks:
+        backup(MARKS_PATH)
+        write_json(MARKS_PATH, moved)
+    return count
 
 
 def load_config():
@@ -750,6 +814,9 @@ def main(args):
         # 从标准输入读 Key 列表（JSON 数组），避免 Key 出现在进程参数里。
         saved = save_accounts(json.loads(sys.stdin.read() or "[]"))
         print(json.dumps({"saved": len(saved)}))
+        return 0
+    if args and args[0] == "--rename-accounts":
+        print(json.dumps({"renamed": rename_accounts(json.loads(sys.stdin.read() or "{}"))}))
         return 0
     if args and args[0] == "--mark":
         if len(args) < 4:

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuartzCore
 import Observation
 import ServiceManagement
 
@@ -23,27 +24,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             YuliangImport.accessTokensOnce()
             NSApp.mainMenu = MainMenu.build()
             // `--dark` / `--light` force an appearance, for checking the design.
+            // The Dev edition is only ever used in light mode.
+            if BuildInfo.isDev { NSApp.appearance = NSAppearance(named: .aqua) }
             if CommandLine.arguments.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
             if CommandLine.arguments.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
-            ClaudeStore.shared.activate()
             CodexStore.shared.activate()
-            AntigravityStore.shared.activate()
+            RefreshClock.shared.start()
             WindowManager.shared.showMain()
+            SiteWindow.shared.openFromArguments()
             MenuBarController.shared.start()
             Updates.shared.start()
             let center = NSWorkspace.shared.notificationCenter
             center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated {
-                    ClaudeStore.shared.deactivate()
+                    RefreshClock.shared.stop()
                     CodexStore.shared.deactivate()
-                    AntigravityStore.shared.deactivate()
                 }
             }
             center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated {
-                    ClaudeStore.shared.activate()
                     CodexStore.shared.activate()
-                    AntigravityStore.shared.activate()
+                    RefreshClock.shared.start()
                 }
             }
         }
@@ -95,9 +96,23 @@ final class Prefs {
 @MainActor
 final class WindowManager {
     static let shared = WindowManager()
-    /// The window has one size; neither side can be dragged.
-    static let size = NSSize(width: 385, height: 650)
+    /// The window has one size; neither side can be dragged. 站点's 详情 widens it to `wide` and back.
+    /// The page, with the tabs in a capsule floating over its foot; 站点's 详情 opens to the right of it.
+    static let page: CGFloat = 385
+    static let detail: CGFloat = 640
+    static let size = NSSize(width: page, height: 650)
+    static let wide = NSSize(width: page + detail, height: 650)
+    /// The capsule's gap to the window's foot, and how much of the foot a page keeps clear so its last row can be
+    /// scrolled out from under it.
+    static let dockGap: CGFloat = 12
+    static let dockClear: CGFloat = 64
     private var window: NSWindow?
+    private var expanded = false
+    /// Where the left edge was before widening, and where widening put it (pushed left if the screen ran out):
+    /// narrowing goes back to the first unless the window has been moved since.
+    private var homeX: CGFloat = 0
+    private var wideX: CGFloat = 0
+    private let glide = WindowGlide()
 
     func showMain() {
         if window == nil {
@@ -105,12 +120,16 @@ final class WindowManager {
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                   styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
-            window.contentView = NSHostingView(rootView: SwitcherView())
+            let hosting = NSHostingView(rootView: SwitcherView())
+            // The window's size is set here, not by the view: the wide page is laid out at full width while the
+            // window is still growing towards it.
+            hosting.sizingOptions = []
+            window.contentView = hosting
             // The whole frame, title bar included (the content runs under it), is this size.
             window.minSize = size
-            window.maxSize = size
+            window.maxSize = WindowManager.wide
             window.title = BuildInfo.appName
-            // The view draws its own title row (tab switch and tools); the system title stays for Mission Control.
+            // The view draws its own tabs and tools; the system title stays for Mission Control.
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
             window.isMovableByWindowBackground = true
@@ -128,11 +147,81 @@ final class WindowManager {
         window?.makeKeyAndOrderFront(nil)
     }
 
+    /// Widens the window for 站点's 详情, or brings it back, keeping its top-left corner where it is. `then` runs
+    /// once the window has arrived (at once if it is already there).
+    func setExpanded(_ on: Bool, then: (() -> Void)? = nil) {
+        guard let window, on != expanded else { then?(); return }
+        expanded = on
+        let size = on ? WindowManager.wide : WindowManager.size
+        let old = glide.target ?? window.frame
+        var x = old.minX
+        if on {
+            homeX = old.minX
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                x = max(visible.minX, min(x, visible.maxX - size.width))
+            }
+            wideX = x
+        } else if abs(old.minX - wideX) < 1 {
+            x = homeX
+        }
+        let frame = NSRect(x: x, y: old.maxY - size.height, width: size.width, height: size.height)
+        // One turn of the run loop first, so the page that was just swapped in is drawn before the window moves
+        // and building it costs a moment's wait instead of dropped frames.
+        DispatchQueue.main.async { [glide] in glide.run(window, to: frame, done: then) }
+    }
+
     func applyLevel() {
         guard let window else { return }
         let onTop = Prefs.shared.onTop
         window.level = onTop ? .floating : .normal
         window.collectionBehavior = onTop ? [.canJoinAllSpaces, .fullScreenAuxiliary] : []
+    }
+}
+
+/// Moves a window to a frame on the display's own clock (120 Hz where the screen has it), along a critically damped
+/// spring: off from rest, quick through the middle, settling without overshoot.
+@MainActor
+final class WindowGlide: NSObject {
+    /// Where the window is heading while it moves.
+    private(set) var target: NSRect?
+    private var link: CADisplayLink?
+    private weak var window: NSWindow?
+    private var from = NSRect.zero
+    private var began: CFTimeInterval = 0
+    private var done: (() -> Void)?
+    private static let duration: CFTimeInterval = 0.42
+    private static let stiffness = 9.0
+
+    func run(_ window: NSWindow, to frame: NSRect, done: (() -> Void)?) {
+        link?.invalidate()
+        // A window that is not on screen has no display clock to run on: put it there directly.
+        guard window.isVisible else { link = nil; target = nil; window.setFrame(frame, display: false); done?(); return }
+        self.window = window; from = window.frame; target = frame; began = 0; self.done = done
+        let link = window.displayLink(target: self, selector: #selector(step(_:)))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func step(_ link: CADisplayLink) {
+        guard let window, let target else { finish(); return }
+        if began == 0 { began = link.timestamp }
+        let t = min(1, max(0, (link.targetTimestamp - began) / Self.duration))
+        func spring(_ t: Double) -> Double { 1 - (1 + Self.stiffness * t) * exp(-Self.stiffness * t) }
+        let k = CGFloat(spring(t) / spring(1))
+        if t >= 1 {
+            window.setFrame(target, display: true)
+            finish()
+            return
+        }
+        func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { ((a + (b - a) * k) * 2).rounded() / 2 }
+        window.setFrame(NSRect(x: mix(from.minX, target.minX), y: mix(from.minY, target.minY),
+                               width: mix(from.width, target.width), height: mix(from.height, target.height)), display: true)
+    }
+
+    private func finish() {
+        link?.invalidate(); link = nil; target = nil
+        let done = self.done; self.done = nil
+        done?()
     }
 }
 
@@ -176,9 +265,7 @@ enum MainMenu {
         let windowMenu = NSMenu(title: "窗口")
         windowMenu.addItem(withTitle: name, action: #selector(MenuTarget.showMain), keyEquivalent: "0").target = MenuTarget.shared
         if AdminStore.available {
-            // Dev edition only: Ciallo and fingerprint checks, and the server overview.
-            windowMenu.addItem(withTitle: "Ciallo 检测", action: #selector(MenuTarget.showCiallo), keyEquivalent: "9").target = MenuTarget.shared
-            windowMenu.addItem(withTitle: "服务器", action: #selector(MenuTarget.showServer), keyEquivalent: "8").target = MenuTarget.shared
+            windowMenu.addItem(withTitle: "站点详情", action: #selector(MenuTarget.showSite), keyEquivalent: "1").target = MenuTarget.shared
         }
         windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -192,8 +279,7 @@ enum MainMenu {
 final class MenuTarget: NSObject {
     static let shared = MenuTarget()
     @objc func showMain() { MainActor.assumeIsolated { WindowManager.shared.showMain() } }
-    @objc func showCiallo() { MainActor.assumeIsolated { if AdminStore.available { CialloWindow.shared.show(tab: .bench) } } }
-    @objc func showServer() { MainActor.assumeIsolated { if AdminStore.available { CialloWindow.shared.show(tab: .server) } } }
+    @objc func showSite() { MainActor.assumeIsolated { SiteWindow.shared.show() } }
 }
 
 /// Before 1.1 the app was com.lazymice.qiehao; carry its window and toggle settings over once.

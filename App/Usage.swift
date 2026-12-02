@@ -899,7 +899,7 @@ enum AntigravityTokenUsage {
     }
 }
 
-/// 30-day usage for every card, refreshed with the balances (every 5 minutes).
+/// 30-day usage for every card, refreshed with the balances (each beat of RefreshClock).
 @Observable @MainActor
 final class UsageStore {
     static let shared = UsageStore()

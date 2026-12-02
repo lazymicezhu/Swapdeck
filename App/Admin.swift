@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Observation
 
 /// The site owner's view of the Lazymice relay (sub2api's /api/v1/admin): server load, every upstream account's
@@ -75,7 +76,7 @@ struct ServerUserRank: Identifiable, Hashable {
     var cost: Double
     var requests: Int
     var tokens: Int
-    var display: String { username.isEmpty ? Sub2API.shortName(email) : username }
+    var display: String { username.isEmpty ? String(Sub2API.shortName(email).split(separator: "@").first ?? "") : username }
 }
 
 struct ServerRequest: Identifiable, Hashable {
@@ -206,16 +207,25 @@ final class AdminStore {
 
     // MARK: Reading
 
+    /// Reads everything again. Asked while a read is under way, it reads once more when that one ends, so what
+    /// a check that just finished used is never missed.
     func refresh() async {
-        guard signedIn, !refreshing else { return }
+        guard signedIn else { return }
+        if refreshing { again = true; return }
         refreshing = true
         message = nil
         defer { refreshing = false; refreshedAt = Date() }
-        async let a: Void = loadAccounts()
-        async let b: Void = loadOverview()
-        async let c: Void = loadUsers()
-        _ = await (a, b, c)
+        repeat {
+            again = false
+            async let a: Void = loadAccounts()
+            async let b: Void = loadOverview()
+            async let c: Void = loadUsers()
+            _ = await (a, b, c)
+        } while again && signedIn
+        await CheckStore.shared.follow(accounts)
     }
+
+    private var again = false
 
     private func loadAccounts() async {
         var rows: [[String: Any]] = []
@@ -342,13 +352,13 @@ final class AdminStore {
                             cost: Sub2API.number(stats["cost"]) ?? 0)
     }
 
-    private static let isoPlain = ISO8601DateFormatter()
-    private static let isoFraction: ISO8601DateFormatter = {
+    nonisolated(unsafe) private static let isoPlain = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let isoFraction: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
     }()
 
     /// An RFC 3339 string, or Unix seconds.
-    static func date(_ value: Any?) -> Date? {
+    nonisolated static func date(_ value: Any?) -> Date? {
         if let s = value as? String, !s.isEmpty {
             if let d = isoFraction.date(from: s) ?? isoPlain.date(from: s) { return d }
             if let n = Double(s), n > 0 { return Date(timeIntervalSince1970: n) }
@@ -429,6 +439,18 @@ final class AdminStore {
         return all
     }
 
+    /// Which account each check key on the server was opened for, by the key itself: the key is named after the
+    /// account's id, which a rename on the server does not change.
+    func checkKeyOwners() async -> [String: Int] {
+        var owners: [String: Int] = [:]
+        for item in await ownKeys() {
+            guard let name = item["name"] as? String, name.hasPrefix(Self.prefix), let id = Int(name.dropFirst(Self.prefix.count)),
+                  let key = item["key"] as? String, !key.contains("*") else { continue }
+            owners[key] = id
+        }
+        return owners
+    }
+
     /// Removes every key and group this app opened for checks. Returns the removed keys, so they can be dropped
     /// from the local list, and what could not be removed.
     func removeCheckKeys() async -> (keys: Set<String>, failures: [String]) {
@@ -449,5 +471,27 @@ final class AdminStore {
             }
         }
         return (removed, failures)
+    }
+
+    // MARK: Writing
+
+    /// Deletes an upstream account from the server, with the group and key opened here to check it. Returns
+    /// what went wrong, or nil.
+    func deleteAccount(_ account: ServerAccount) async -> String? {
+        if case .failure(let failure) = await api("admin/accounts/\(account.id)", method: "DELETE") {
+            return "删除账号失败：\(failure.message)"
+        }
+        accounts.removeAll { $0.id == account.id }
+        // Its check group and key are no use without it; a failure here only leaves them for 清理.
+        let name = Self.prefix + String(account.id)
+        for item in await ownKeys() where item["name"] as? String == name {
+            if let id = Sub2API.int(item["id"]) { _ = await api("keys/\(id)", method: "DELETE") }
+        }
+        if case .success(let data) = await api("admin/groups/all"),
+           let id = Sub2API.list(data).first(where: { $0["name"] as? String == name }).flatMap({ Sub2API.int($0["id"]) }) {
+            _ = await api("admin/groups/\(id)", method: "DELETE")
+        }
+        await refresh()
+        return nil
     }
 }

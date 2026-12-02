@@ -391,13 +391,13 @@ final class CodexStore {
     /// Always: a switch restarts Codex so it takes effect.
     let restartCodex = true
 
-    static let refreshEvery: TimeInterval = 2 * 60
     private let defaults = UserDefaults.standard
     private static let file = "codex-profiles.json"
     private static let quotaFile = "codex-quotas.json"
     private var loop: Task<Void, Never>?
     private var lastAuthDate: Date?
-    private var nextRefresh = Date.distantPast
+    /// The shared clock does the timed reads; this is only brought forward when a new login wants one now.
+    private var nextRefresh = Date.distantFuture
 
     private struct Saved: Codable { var profiles: [CodexProfile] }
 
@@ -726,7 +726,7 @@ final class CodexStore {
     func refreshAll() async {
         guard !refreshing else { return }
         refreshing = true
-        nextRefresh = Date().addingTimeInterval(Self.refreshEvery)
+        nextRefresh = .distantFuture
         for profile in profiles { await refresh(profile) }
         await UsageStore.shared.refreshAccounts()
         refreshing = false

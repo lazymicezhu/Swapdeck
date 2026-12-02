@@ -110,7 +110,7 @@ struct UsagePage: View {
                 ModelCard(rows: modelRows(lines), range: range.label)
                 TokenCard(tokens: tokens, range: range.label)
             }
-            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 20)
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, WindowManager.dockClear)
         }
         .scrollIndicators(.never)
         .task {
@@ -180,7 +180,7 @@ enum TokenFmt {
 }
 
 /// A small capsule switch, in the window's own greys.
-private struct Segments<Item: Hashable>: View {
+struct Segments<Item: Hashable>: View {
     let items: [Item]
     @Binding var selection: Item
     let title: (Item) -> String
@@ -732,7 +732,7 @@ private struct SpendCard: View {
     }
 }
 
-private struct PlainCard<Content: View>: View {
+struct PlainCard<Content: View>: View {
     let title: String
     let detail: String
     @ViewBuilder let content: Content

@@ -145,7 +145,6 @@ final class ClaudeStore {
     private let defaults = UserDefaults.standard
     private static let file = "claude-providers.json"
     private struct Saved: Codable { var providers: [ClaudeProvider] }
-    private var loop: Task<Void, Never>?
 
     private init() {
         providers = Disk.read(Saved.self, Self.file)?.providers ?? []
@@ -157,19 +156,6 @@ final class ClaudeStore {
         let url = ClaudeConfig.currentBaseURL()
         return providers.first { Endpoint.sameRoot($0.baseURL, url) }?.id
     }
-
-    func activate() {
-        guard loop == nil else { return }
-        loop = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.refreshAll()
-                try? await Task.sleep(for: .seconds(CodexStore.refreshEvery))
-            }
-        }
-    }
-
-    func deactivate() { loop?.cancel(); loop = nil }
 
     private func save() { Disk.write(Saved(providers: providers), Self.file) }
 

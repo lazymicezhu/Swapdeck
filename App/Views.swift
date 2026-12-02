@@ -2,8 +2,10 @@ import SwiftUI
 import AppKit
 
 enum SwitcherTab: String, CaseIterable, Identifiable {
-    case claude = "Claude", codex = "Codex", agy = "AGY", usage = "用量"
+    case claude = "Claude", codex = "Codex", agy = "AGY", usage = "用量", site = "站点"
     var id: Self { self }
+    /// 站点 (the relay's accounts, their checks and the server's load) is in the Dev edition only.
+    @MainActor static var shown: [SwitcherTab] { allCases.filter { $0 != .site || AdminStore.available } }
 }
 
 /// The card case: every account or relay is a card. The one in use sits in front, fully open;
@@ -14,87 +16,186 @@ struct SwitcherView: View {
     @State private var tab: String = {
         let saved = UserDefaults.standard.string(forKey: "switcher.tab")
         if saved == "Gemini" { return SwitcherTab.agy.rawValue }
+        if saved == SwitcherTab.site.rawValue, !AdminStore.available { return SwitcherTab.claude.rawValue }
         return saved ?? SwitcherTab.claude.rawValue
     }()
     @State private var showSettings = false
     private var claude = ClaudeStore.shared
     private var codex = CodexStore.shared
     private var antigravity = AntigravityStore.shared
+    private var admin = AdminStore.shared
+    private var selection = SiteSelection.shared
+    private var clock = RefreshClock.shared
+    @Namespace private var dockSpace
 
+    /// 站点's 详情 is open: the window is wide, with the detail pane to the right of the list.
+    private var showsDetail: Bool { isSite && selection.expanded }
     private var isCodex: Bool { tab == SwitcherTab.codex.rawValue }
     private var isAGY: Bool { tab == SwitcherTab.agy.rawValue }
     private var isUsage: Bool { tab == SwitcherTab.usage.rawValue }
+    private var isSite: Bool { tab == SwitcherTab.site.rawValue }
     private var refreshing: Bool {
+        if isSite { return admin.refreshing || admin.checking }
         if isUsage { return codex.refreshing || claude.refreshing }
         if isAGY { return antigravity.refreshing }
         return isCodex ? codex.refreshing : claude.refreshing
     }
     private var refreshedAt: Date? {
+        if isSite { return admin.refreshedAt }
         if isUsage { return claude.refreshedAt }
         if isAGY { return antigravity.refreshedAt }
         return isCodex ? codex.refreshedAt : claude.refreshedAt
     }
+    private var refreshHelp: String {
+        guard let refreshedAt else { return "刷新" }
+        guard clock.next != nil else { return "刷新（上次 \(Fmt.time(refreshedAt))）" }
+        return "刷新全部（上次 \(Fmt.time(refreshedAt))，每分钟圆环走完自动刷新" + (isSite ? "，检测完也会刷新）" : "）")
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            titleBar
-            Group {
-                if isUsage { UsagePage() }
-                else if isAGY { AGYCase() }
-                else if isCodex { CodexCase() }
-                else { ClaudeCase() }
+        // The page keeps its width and its place whatever the window does; 站点's 详情 is laid out beside it at
+        // full width and the window opens out over it. Both hang off an empty filler as an overlay, so what
+        // does not fit yet is cut off at the right instead of pushing anything about.
+        Color.clear.overlay(alignment: .topLeading) {
+            HStack(spacing: 0) {
+                Group {
+                    if isSite { SitePage() }
+                    else if isUsage { UsagePage() }
+                    else if isAGY { AGYCase() }
+                    else if isCodex { CodexCase() }
+                    else { ClaudeCase() }
+                }
+                // The row of the window buttons stays empty: every page starts under it.
+                .padding(.top, 28)
+                .frame(width: WindowManager.page).frame(maxHeight: .infinity)
+                .overlay(alignment: .bottom) { dock.padding(.bottom, WindowManager.dockGap) }
+                if showsDetail {
+                    SiteDetailView()
+                        .frame(width: WindowManager.detail).frame(maxHeight: .infinity)
+                        .transition(.opacity)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .overlay(alignment: .bottom) { Toast(message: isUsage || isAGY ? nil : isCodex ? codex.message : claude.message) }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .overlay(alignment: .bottom) { Toast(message: isSite ? siteMessage : isUsage || isAGY ? nil : isCodex ? codex.message : claude.message) }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Palette.window)
         .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $showSettings) { SettingsSheet() }
-        .onChange(of: tab) { _, value in UserDefaults.standard.set(value, forKey: "switcher.tab") }
+        .onChange(of: tab) { _, value in
+            UserDefaults.standard.set(value, forKey: "switcher.tab")
+            // Leaving 站点 closes its 详情, so coming back starts from the list.
+            if value != SwitcherTab.site.rawValue { selection.expanded = false }
+        }
+        .onChange(of: selection.expanded) { _, on in if on, !isSite { tab = SwitcherTab.site.rawValue } }
+        .onChange(of: showsDetail) { _, on in WindowManager.shared.setExpanded(on) }
+        .onAppear {
+            guard selection.expanded else { return }
+            tab = SwitcherTab.site.rawValue
+            WindowManager.shared.setExpanded(true)
+        }
     }
 
-    /// Sits in the transparent title bar, clear of the window buttons; the switch stays centred.
-    private var titleBar: some View {
+    /// The tabs, in a glass capsule floating over the foot of the page, which scrolls under it: an icon each, the
+    /// current one on an ink disc that slides between them. Refresh and settings sit at its end.
+    private var dock: some View {
         HStack(spacing: 0) {
-            Color.clear.frame(width: 64, height: 1)
-            Spacer(minLength: 0)
-            HStack(spacing: 2) {
-                ForEach(SwitcherTab.allCases) { item in
-                    let on = item.rawValue == tab
-                    Button { withAnimation(.snappy(duration: 0.22)) { tab = item.rawValue } } label: {
-                        Text(item.rawValue)
-                            .font(.system(size: 12.5, weight: on ? .semibold : .regular))
-                            .foregroundStyle(on ? Palette.inkText : Color.secondary)
-                            .padding(.horizontal, 11).padding(.vertical, 5)
-                            .background(Capsule().fill(on ? Palette.ink : Color.clear))
-                            .contentShape(Capsule())
+            ForEach(SwitcherTab.shown) { item in
+                let on = item.rawValue == tab
+                Button { withAnimation(.snappy(duration: 0.22)) { tab = item.rawValue } } label: {
+                    RailIcon(tab: item).frame(width: 15, height: 15)
+                        .foregroundStyle(on ? Palette.inkText : Color.secondary)
+                        .frame(width: 38, height: 32)
+                        .background { if on { Capsule().fill(Palette.ink).matchedGeometryEffect(id: "on", in: dockSpace) } }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                // 站点 twice opens its 详情 to the right, and twice again closes it.
+                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    guard item == .site else { return }
+                    selection.expanded ? SiteWindow.shared.close() : SiteWindow.shared.show()
+                })
+                .help(item == .site ? "站点（双击展开详情）" : item.rawValue)
+            }
+            Rectangle().fill(Color.primary.opacity(0.12)).frame(width: 1, height: 16).padding(.leading, 7).padding(.trailing, 4)
+            // One ring for every page: the button reads them all and starts the minute again.
+            ToolButton(symbol: "arrow.clockwise", help: refreshHelp, busy: refreshing || clock.busy, next: clock.next) {
+                Task {
+                    if isSite {
+                        await CheckStore.shared.load()
+                        if !admin.signedIn { await admin.detect() }
                     }
-                    .buttonStyle(.plain)
+                    if isUsage { await UsageStore.shared.refreshAntigravity() }
+                    await clock.beat()
                 }
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 2) {
-                ToolButton(symbol: "arrow.clockwise", help: refreshedAt.map { "刷新（上次 \(Fmt.time($0))）" } ?? "刷新", busy: refreshing) {
-                    Task {
-                        if isUsage {
-                            async let a: Void = claude.refreshAll()
-                            async let b: Void = codex.refreshAll()
-                            async let c: Void = antigravity.refreshAll()
-                            async let d: Void = UsageStore.shared.refreshAntigravity()
-                            _ = await (a, b, c, d)
-                        }
-                        else if isAGY { await antigravity.refreshAll() }
-                        else if isCodex { await codex.refreshAll() }
-                        else { await claude.refreshAll() }
-                    }
-                }
-                ToolButton(symbol: "gearshape", help: "设置") { showSettings = true }
-            }
-            .frame(width: 64, alignment: .trailing)
+            ToolButton(symbol: "gearshape", help: "设置") { showSettings = true }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 40)
+        .padding(.leading, 4).padding(.trailing, 6).padding(.vertical, 4)
+        .modifier(DockGlass())
+    }
+}
+
+/// Liquid Glass where the system has it, the plain frosted material before that.
+private struct DockGlass: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffect(.regular, in: Capsule())
+        } else {
+            content
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+                .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
+        }
+    }
+}
+
+/// The marks drawn here rather than borrowed, as one family: the same line, the same box, round ends. An arch for
+/// Antigravity, three bars for 用量, two stacked units with a lamp each for 站点.
+private struct RailGlyph: Shape {
+    let tab: SwitcherTab
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + w * x, y: rect.minY + h * y) }
+        var p = Path()
+        switch tab {
+        case .agy:
+            p.move(to: at(0.16, 0.84))
+            p.addCurve(to: at(0.5, 0.17), control1: at(0.29, 0.40), control2: at(0.37, 0.17))
+            p.addCurve(to: at(0.84, 0.84), control1: at(0.63, 0.17), control2: at(0.71, 0.40))
+        case .usage:
+            for (x, top) in [(0.22, 0.58), (0.5, 0.18), (0.78, 0.40)] as [(CGFloat, CGFloat)] {
+                p.move(to: at(x, 0.83)); p.addLine(to: at(x, top))
+            }
+        case .site:
+            for y in [0.16, 0.56] as [CGFloat] {
+                p.addRoundedRect(in: CGRect(origin: at(0.13, y), size: CGSize(width: w * 0.74, height: h * 0.28)),
+                                 cornerSize: CGSize(width: w * 0.08, height: w * 0.08), style: .continuous)
+                p.move(to: at(0.30, y + 0.14)); p.addLine(to: at(0.31, y + 0.14))
+            }
+        default: break
+        }
+        return p
+    }
+}
+
+/// A tab's mark in the dock: the two logos the menu bar uses, an arch for Antigravity, symbols for the rest.
+private struct RailIcon: View {
+    let tab: SwitcherTab
+    private static let claude = Bundle.main.image(forResource: "ClaudeTemplate")
+    private static let codex = Bundle.main.image(forResource: "CodexTemplate")
+
+    var body: some View {
+        switch tab {
+        case .claude: logo(Self.claude)
+        case .codex: logo(Self.codex)
+        case .agy, .usage, .site: RailGlyph(tab: tab).stroke(style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    @ViewBuilder private func logo(_ image: NSImage?) -> some View {
+        if let image { Image(nsImage: image).renderingMode(.template).resizable().interpolation(.high).scaledToFit() }
     }
 }
 
@@ -127,12 +228,16 @@ private struct ToolButton: View {
     let symbol: String
     let help: String
     var busy = false
+    /// A refresh button's next automatic read: the button is then just a ring running down to it.
+    var next: Date? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Group {
-                if busy { ProgressView().controlSize(.small) } else { Image(systemName: symbol).font(.system(size: 13)) }
+                if let next { RefreshRing(next: next, busy: busy).frame(width: 13, height: 13) }
+                else if busy { ProgressView().controlSize(.small) }
+                else { Image(systemName: symbol).font(.system(size: 13)) }
             }
             .frame(width: 26, height: 24)
             .contentShape(Rectangle())
@@ -141,6 +246,44 @@ private struct ToolButton: View {
         .foregroundStyle(.secondary)
         .disabled(busy)
         .help(help)
+    }
+}
+
+/// What is left of the minute until the next automatic refresh, as a ring that empties clockwise; while a read
+/// is under way a short arc runs round it instead.
+struct RefreshRing: View {
+    let next: Date
+    var busy = false
+    var interval: TimeInterval = RefreshClock.interval
+    @State private var spin = false
+
+    var body: some View {
+        if busy {
+            ZStack {
+                Circle().stroke(Color.green.opacity(0.15), lineWidth: 1.5)
+                Circle().trim(from: 0, to: 0.28)
+                    .stroke(Color.green, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .rotationEffect(.degrees(spin ? 270 : -90))
+                    .animation(.linear(duration: 0.8).repeatForever(autoreverses: false), value: spin)
+            }
+            .onAppear { spin = true }
+            .onDisappear { spin = false }
+        } else {
+            countdown
+        }
+    }
+
+    private var countdown: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let left = max(0, min(1, next.timeIntervalSince(context.date) / interval))
+            ZStack {
+                Circle().stroke(Color.green.opacity(0.15), lineWidth: 1.5)
+                Circle().trim(from: 1 - left, to: 1)
+                    .stroke(Color.green, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 1), value: left)
+            }
+        }
     }
 }
 
@@ -299,7 +442,7 @@ extension CodexWindow {
 
 /// One rate-limit window as 20 cells; neutral until it runs low. Used up, the cells stay empty and the countdown
 /// next to the label says when it comes back.
-private struct Meter: View {
+struct Meter: View {
     let label: String
     let window: CodexWindow?
 
@@ -427,7 +570,7 @@ private struct UsageBars: View {
 
 /// One window on a stacked card, as wide as the card: 20 cells, neutral until it runs low. Used up, the row becomes a
 /// red line ending in the time it comes back, still the width of the cells so its right edge meets the last cell.
-private struct MiniRow: View {
+struct MiniRow: View {
     let window: CodexWindow?
     /// Only the 5-hour row names its reset time; a used-up 7-day row is just the line.
     let showsReset: Bool
@@ -565,14 +708,15 @@ private struct CardCase<Menu: View>: View {
 }
 
 /// What the dashed slot opens into: an ink card listing what can be added.
-private struct AddChoices: View {
+struct AddChoices: View {
+    var title = "添加"
     let close: () -> Void
     let choices: [(title: String, detail: String, enabled: Bool, action: () -> Void)]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("添加").font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
+                Text(title).font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
                 Spacer()
                 Button(action: close) {
                     Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
@@ -609,7 +753,7 @@ private struct AddChoices: View {
 }
 
 /// The dashed slot at the bottom of the case.
-private struct AddSlot<Label: View>: View {
+struct AddSlot<Label: View>: View {
     @ViewBuilder let label: Label
 
     var body: some View {
@@ -639,8 +783,9 @@ enum MessageExpiry {
 }
 
 /// The result of the last action, shown briefly at the bottom.
-private struct Toast: View {
+struct Toast: View {
     let message: String?
+    var bottom: CGFloat = 80
     @State private var shown: String?
 
     var body: some View {
@@ -653,7 +798,7 @@ private struct Toast: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
                     .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-                    .padding(.horizontal, 16).padding(.bottom, 80)
+                    .padding(.horizontal, 16).padding(.bottom, bottom)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { self.shown = nil } }
             }
@@ -667,7 +812,7 @@ private struct Toast: View {
     }
 }
 
-private struct CaseLayout<Cards: View, Footer: View>: View {
+struct CaseLayout<Cards: View, Footer: View>: View {
     @ViewBuilder let cards: Cards
     @ViewBuilder let footer: Footer
 
@@ -678,8 +823,9 @@ private struct CaseLayout<Cards: View, Footer: View>: View {
                     .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 24)
             }
             .scrollIndicators(.never)
+            // The footer stays clear of the dock.
             footer
-                .padding(.horizontal, 16).padding(.bottom, 16).padding(.top, 4)
+                .padding(.horizontal, 16).padding(.bottom, WindowManager.dockClear).padding(.top, 4)
         }
     }
 }

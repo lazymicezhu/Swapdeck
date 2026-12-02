@@ -87,7 +87,7 @@ EOF
 fi
 cp App/Resources/*Template*.png "$APP/Contents/Resources/"  # menu bar logos
 cp App/Resources/prices.json "$APP/Contents/Resources/"  # LiteLLM prices until the first download
-# Dev edition only: the Ciallo and fingerprint check scripts (copied to the data folder when the window opens).
+# Dev edition only: the Ciallo and fingerprint check scripts (copied to the data folder when the 站点 tab opens).
 # The Codex context snapshot is not in the repository; a build without it takes the one already in the data folder.
 if (( DEV )); then
   mkdir -p "$APP/Contents/Resources/ciallo"

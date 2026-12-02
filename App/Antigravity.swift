@@ -168,24 +168,10 @@ final class AntigravityStore {
     private(set) var live = false
 
     private static let cacheFile = "antigravity-quota.json"
-    private var loop: Task<Void, Never>?
 
     private init() {
         status = Disk.read(AGStatus.self, Self.cacheFile)
     }
-
-    func activate() {
-        guard loop == nil else { return }
-        loop = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.refreshAll()
-                try? await Task.sleep(for: .seconds(CodexStore.refreshEvery))
-            }
-        }
-    }
-
-    func deactivate() { loop?.cancel(); loop = nil }
 
     func refreshAll() async {
         guard !refreshing else { return }
