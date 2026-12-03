@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Ciallo 检测：用真实 Codex 请求的上下文快照，通过 sub2api 网关测试指定账号。
 
-快照（codex_ciallo_context.json）是在服务器上用 codex exec 抓的。每次检测换上新的会话 / 轮次 / 条目 ID；
+快照（codex_ciallo_context.json）用的是 Codex Desktop 0.167 的请求（11 月 13 日抓的）。codex exec 0.173 的新快照
+人设改成「清晰、专业」、又带 verbosity: low，健康的 sol 也常不出颜文字，会误报异常，所以不用。
+每次检测换上新的会话 ID；
 时区和日期按该账号出口 IP 所在地：App 在环境变量 CIALLO_EXITS 里给出
 {账号名: {"timezone", "ip", "place"}}，没给的账号用快照里的时区。
 
@@ -79,7 +81,7 @@ DATE_PLACEHOLDER = "{{CURRENT_DATE}}"
 TIMEOUT = 300
 
 TIMEZONE_PLACEHOLDER = "{{TIMEZONE}}"
-# 快照没写时区、App 也没给出口时用（快照是经夏威夷出口抓的）。
+# 快照没写时区、App 也没给出口时用（codex exec 快照是经夏威夷出口抓的；Desktop 快照自带 Asia/Hong_Kong）。
 DEFAULT_TIMEZONE = "Pacific/Honolulu"
 
 # 旧格式快照（Codex Desktop 0.167，带 instructions / tools）用的客户端标识。新格式快照自带请求头。

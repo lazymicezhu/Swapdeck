@@ -113,6 +113,8 @@ final class AdminStore {
     private(set) var checking = false
 
     private(set) var accounts: [ServerAccount] = []
+    /// The group named ChatGPT, the one the accounts in real use serve; nil until read or when there is none.
+    private(set) var chatGPTGroupID: Int?
     private(set) var overview: ServerOverview?
     private(set) var overviewNote: String?
     private(set) var ranking: [ServerUserRank] = []
@@ -192,7 +194,7 @@ final class AdminStore {
         try? Secrets.set([Self.ownAccess: nil, Self.ownRefresh: nil])
         accessKey = Self.ownAccess; refreshKey = Self.ownRefresh
         signedIn = false; email = nil; userID = nil
-        accounts = []; overview = nil; ranking = []; recent = []
+        accounts = []; chatGPTGroupID = nil; overview = nil; ranking = []; recent = []
     }
 
     /// An authorized call; an expired access token is renewed once.
@@ -222,12 +224,21 @@ final class AdminStore {
             async let a: Void = loadAccounts()
             async let b: Void = loadOverview()
             async let c: Void = loadUsers()
-            _ = await (a, b, c)
+            async let d: Void = loadGroups()
+            _ = await (a, b, c, d)
         } while again && signedIn
         await CheckStore.shared.follow(accounts)
     }
 
     private var again = false
+
+    /// Finds the ChatGPT group by name, whatever its case. A failed read keeps what was found before.
+    private func loadGroups() async {
+        guard case .success(let data) = await api("admin/groups/all") else { return }
+        chatGPTGroupID = Sub2API.list(data)
+            .first { ($0["name"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() == "chatgpt" }
+            .flatMap { Sub2API.int($0["id"]) }
+    }
 
     private func loadAccounts() async {
         var rows: [[String: Any]] = []

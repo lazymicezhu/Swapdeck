@@ -519,35 +519,59 @@ struct SiteAccount: Identifiable {
         }
     }
 
-    /// Out of the rotation — paused or switched off: its row goes grey behind a red light.
+    /// Out of the rotation — paused or switched off: its row goes grey.
     var idle: Bool {
         switch state {
         case .paused, .off: return true
         default: return false
         }
     }
+
+    /// Whether the account serves the ChatGPT group; nil for a local key, or while no such group is known.
+    @MainActor var inService: Bool? {
+        guard let server, let group = AdminStore.shared.chatGPTGroupID else { return nil }
+        return server.groupIDs.contains(group)
+    }
 }
 
-/// An account's lights, of three colours only: red while it is out of the rotation, then what the last Ciallo
-/// was marked — green for 正常, yellow for 异常. Both when both hold; a faint ring when neither does.
+/// One of an account's two lights, which keep their places beside its two lines. The upper one is the group:
+/// black while the account is in ChatGPT, red once it was taken out. The lower one is the last Ciallo: green for
+/// 正常, yellow for 异常, a faint ring before any. A paused or switched-off account shows neither, unless it is
+/// also out of the group, when only the red stays.
 struct VerdictDot: View {
+    enum Slot { case group, verdict }
     let account: SiteAccount
+    let slot: Slot
     private var checks = CheckStore.shared
 
     static let red = Palette.alarm
     static let yellow = Color(light: 0xF2B200, dark: 0xFFD23F)
     static let green = Color(light: 0x30B14F, dark: 0x3DD66B)
 
-    init(account: SiteAccount) { self.account = account }
+    init(account: SiteAccount, slot: Slot) { self.account = account; self.slot = slot }
 
     var body: some View {
-        let verdict = checks.latest[account.name]?.verdict
-        let lights = [account.idle ? Self.red : nil, verdict == .normal ? Self.green : verdict == .abnormal ? Self.yellow : nil].compactMap { $0 }
-        VStack(spacing: 3) {
-            if lights.isEmpty { Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 1.2).frame(width: 6, height: 6) }
-            ForEach(Array(lights.enumerated()), id: \.offset) { Circle().fill($0.element).frame(width: 6, height: 6) }
+        Group {
+            switch slot {
+            case .group:
+                switch account.inService {
+                case true? where !account.idle: Circle().fill(Color.primary)
+                case false?: Circle().fill(Self.red)
+                default: Color.clear
+                }
+            case .verdict:
+                if account.idle {
+                    Color.clear
+                } else {
+                    switch checks.latest[account.name]?.verdict {
+                    case .normal?: Circle().fill(Self.green)
+                    case .abnormal?: Circle().fill(Self.yellow)
+                    default: Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 1.1)
+                    }
+                }
+            }
         }
-        .frame(width: 6)
+        .frame(width: 6, height: 6)
     }
 }
 
@@ -645,7 +669,7 @@ private struct AccountRow: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
-                        VerdictDot(account: account)
+                        VerdictDot(account: account, slot: .group)
                         let label = Text(account.label).font(.system(size: 13.5, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                         // The mailbox name is shown whole or not at all: squeezed, it is a stray letter.
                         ViewThatFits(in: .horizontal) {
@@ -660,7 +684,10 @@ private struct AccountRow: View {
                         }
                         .opacity(dim)
                     }
-                    second(live, preparing, queued).font(.system(size: 11)).monospacedDigit().lineLimit(1).padding(.leading, 13).opacity(dim)
+                    HStack(spacing: 7) {
+                        VerdictDot(account: account, slot: .verdict)
+                        second(live, preparing, queued).font(.system(size: 11)).monospacedDigit().lineLimit(1).opacity(dim)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .help(account.name)

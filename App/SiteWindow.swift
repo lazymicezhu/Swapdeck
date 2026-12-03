@@ -369,13 +369,16 @@ private struct AccountLine: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
-            HStack(spacing: 7) {
-                VerdictDot(account: account)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(account.label).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
-                    Text(account.mail.ifEmpty(account.line.text)).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    VerdictDot(account: account, slot: .group)
+                    Text(account.label).font(.system(size: 12.5, weight: .semibold)).lineLimit(1).opacity(account.idle ? 0.4 : 1)
                 }
-                .opacity(account.idle ? 0.4 : 1)
+                HStack(spacing: 7) {
+                    VerdictDot(account: account, slot: .verdict)
+                    Text(account.mail.ifEmpty(account.line.text)).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                        .opacity(account.idle ? 0.4 : 1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             window(account.server?.fiveHour)
