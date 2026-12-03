@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Ciallo 检测：用 Codex Desktop 的真实上下文，通过 sub2api 网关测试指定账号。
+"""Ciallo 检测：用真实 Codex 请求的上下文快照，通过 sub2api 网关测试指定账号。
+
+快照（codex_ciallo_context.json）是在服务器上用 codex exec 抓的。每次检测换上新的会话 / 轮次 / 条目 ID；
+时区和日期按该账号出口 IP 所在地：App 在环境变量 CIALLO_EXITS 里给出
+{账号名: {"timezone", "ip", "place"}}，没给的账号用快照里的时区。
 
 平时双击 Ciallo.app 即可，它在后台调用本脚本。也可以在终端里用：
   python3 ciallo.py               检测全部账号，结果写入历史
@@ -70,12 +74,16 @@ def is_quota_error(record):
     err = str(record.get("error") or "").lower()
     return record.get("status") == 503 or "service temporarily unavailable" in err
 
-PROMPT = "Ciallo\n"
+PROMPT = "Ciallo"
 DATE_PLACEHOLDER = "{{CURRENT_DATE}}"
 TIMEOUT = 300
 
-# 与快照来源一致的 Codex Desktop 客户端标识。网关据此按官方客户端处理请求
-# （保留 instructions），出站时再换成它自己的规范 UA。
+TIMEZONE_PLACEHOLDER = "{{TIMEZONE}}"
+# 快照没写时区、App 也没给出口时用（快照是经夏威夷出口抓的）。
+DEFAULT_TIMEZONE = "Pacific/Honolulu"
+
+# 旧格式快照（Codex Desktop 0.167，带 instructions / tools）用的客户端标识。新格式快照自带请求头。
+# 网关据此按官方客户端处理请求（保留 instructions），出站时再换成它自己的规范 UA。
 CODEX_VERSION = "0.167.0-alpha.3.2"
 CODEX_ORIGINATOR = "Codex Desktop"
 CODEX_USER_AGENT = (
@@ -196,6 +204,7 @@ def load_config():
     cfg.setdefault("model", "gpt-6.2-sol")
     cfg.setdefault("reasoning_effort", "medium")
     cfg["base_url"] = BASE_URL
+    cfg["exits"] = read_exits()
     return cfg
 
 
@@ -209,19 +218,144 @@ def responses_url(base):
     return base + "/responses"
 
 
-def hong_kong_today():
+def today_in(timezone):
+    from zoneinfo import ZoneInfo  # 时区名不认识就报错，不拿别的日期凑合
+
+    return datetime.datetime.now(ZoneInfo(timezone)).strftime("%Y-%m-%d")
+
+
+def read_exits():
+    """App 给的各账号出口信息。"""
     try:
-        from zoneinfo import ZoneInfo
-
-        now = datetime.datetime.now(ZoneInfo("Asia/Hong_Kong"))
+        exits = json.loads(os.environ.get("CIALLO_EXITS") or "{}")
     except Exception:
-        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
-    return now.strftime("%Y-%m-%d")
+        return {}
+    return exits if isinstance(exits, dict) else {}
 
 
-def build_payload(model, effort, session_id):
-    raw = CONTEXT_PATH.read_text(encoding="utf-8").replace(DATE_PLACEHOLDER, hong_kong_today())
-    snapshot = json.loads(raw)
+def uuid7():
+    """Codex 用的时间有序 UUID（v7）。"""
+    ms = time.time_ns() // 1_000_000
+    rand = int.from_bytes(os.urandom(10), "big")
+    value = (ms << 80) | (0x7 << 76) | (((rand >> 62) & 0xFFF) << 64) | (0b10 << 62) | (rand & ((1 << 62) - 1))
+    return str(uuid.UUID(int=value))
+
+
+def load_snapshot(timezone=None):
+    """读快照，填上时区和该时区的当天日期。返回 (快照, 实际用的时区)。"""
+    raw = CONTEXT_PATH.read_text(encoding="utf-8")
+    timezone = timezone or json.loads(raw).get("timezone") or DEFAULT_TIMEZONE
+    raw = raw.replace(TIMEZONE_PLACEHOLDER, timezone).replace(DATE_PLACEHOLDER, today_in(timezone))
+    return json.loads(raw), timezone
+
+
+def build_request(model, effort, timezone=None):
+    """按快照拼出 (请求体, 请求头, 时区)。新格式照抄 codex exec 的请求，旧格式按 Codex Desktop 0.167 拼。"""
+    snapshot, timezone = load_snapshot(timezone)
+    if "body" not in snapshot:
+        session_id = str(uuid.uuid4())
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": CODEX_USER_AGENT,
+            "originator": CODEX_ORIGINATOR,
+            "session_id": session_id,
+            "x-client-request-id": session_id,
+        }
+        return build_payload(snapshot, model, effort, session_id), headers, timezone
+
+    session_id, turn_id = uuid7(), uuid7()
+    window_id = f"{session_id}:0"
+    fill = {
+        "installation_id": snapshot["installation_id"],
+        "session_id": session_id,
+        "thread_id": session_id,
+        "turn_id": turn_id,
+        "window_id": window_id,
+        "context_window_id": uuid7(),
+        "root_turn_id": turn_id,
+        "turn_started_at_unix_ms": time.time_ns() // 1_000_000,
+        "model": model,
+        "reasoning_effort": effort,
+    }
+    meta = json.dumps({k: fill.get(k, v) for k, v in snapshot["turn_metadata"].items()},
+                      ensure_ascii=False, separators=(",", ":"))
+    client_metadata = {
+        "session_id": session_id,
+        "thread_id": session_id,
+        "turn_id": turn_id,
+        "root_turn_id": turn_id,
+        "x-codex-installation-id": snapshot["installation_id"],
+        "x-codex-window-id": window_id,
+        "x-codex-turn-metadata": meta,
+    }
+
+    items = []
+    for item in snapshot["body"]["input"]:
+        prefix = "at_" if item["type"] == "additional_tools" else "msg_"
+        items.append({"type": item["type"], "id": prefix + uuid7(),
+                      **{k: v for k, v in item.items() if k != "type"}})
+    items.append({"type": "message", "id": "msg_" + uuid7(), "role": "user",
+                  "content": [{"type": "input_text", "text": PROMPT}]})
+
+    body = {}
+    for k, v in snapshot["body"].items():
+        if k == "input":
+            v = items
+        elif k == "model":
+            v = model
+        elif k == "reasoning":
+            v = {**(v or {}), "effort": effort}
+        elif k == "prompt_cache_key":
+            v = session_id
+        elif k == "client_metadata":
+            v = {kk: client_metadata.get(kk) for kk in v}
+        body[k] = v
+
+    headers = {
+        **snapshot["headers"],
+        "accept-encoding": "zstd,gzip",
+        "x-codex-window-id": window_id,
+        "x-codex-turn-metadata": meta,
+        "x-client-request-id": session_id,
+        "session-id": session_id,
+        "thread-id": session_id,
+    }
+    return body, headers, timezone
+
+
+def decoded_lines(resp):
+    """按行读流式响应，网关压缩了就边读边解。gzip 用标准库；zstd 要装了 zstandard 才解得了。"""
+    encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+    if encoding in ("", "identity"):
+        yield from resp
+        return
+    if encoding == "gzip":
+        import zlib
+
+        decompress = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress
+    elif encoding == "zstd":
+        try:
+            import zstandard
+        except ImportError:
+            raise RuntimeError("网关返回了 zstd 压缩的响应，这个 Python 没有 zstandard 解不了")
+        decompress = zstandard.ZstdDecompressor().decompressobj().decompress
+    else:
+        raise RuntimeError(f"不认识的压缩格式：{encoding}")
+    buffer = b""
+    while True:
+        chunk = resp.read1(65536)
+        if not chunk:
+            break
+        buffer += decompress(chunk)
+        *lines, buffer = buffer.split(b"\n")
+        for line in lines:
+            yield line + b"\n"
+    if buffer:
+        yield buffer
+
+
+def build_payload(snapshot, model, effort, session_id):
     snapshot_input = list(snapshot["input"])
     snapshot_input.append(
         {
@@ -265,7 +399,7 @@ def run_test(cfg, index, emit=None):
     """检测第 index 个账号，返回一条结果记录。emit 用来实时报告进度。"""
     emit = emit or (lambda event: None)
     account = cfg["accounts"][index]
-    session_id = str(uuid.uuid4())
+    exit_info = cfg.get("exits", {}).get(account["name"]) or {}
     model, effort = cfg["model"], cfg["reasoning_effort"]
     started = time.monotonic()
     elapsed = lambda: round(time.monotonic() - started, 2)
@@ -285,6 +419,9 @@ def run_test(cfg, index, emit=None):
         "reasoning": None,
         "reply": "",
         "response_id": None,
+        "timezone": None,
+        "exit_ip": exit_info.get("ip"),
+        "exit_place": exit_info.get("place"),
     }
 
     def fail(message, status=None):
@@ -292,7 +429,7 @@ def run_test(cfg, index, emit=None):
         return result
 
     try:
-        payload = build_payload(model, effort, session_id)
+        payload, headers, result["timezone"] = build_request(model, effort, exit_info.get("timezone"))
     except Exception as exc:
         return fail(f"读取上下文快照失败：{exc}")
 
@@ -300,15 +437,7 @@ def run_test(cfg, index, emit=None):
         responses_url(cfg.get("base_url")),
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         method="POST",
-        headers={
-            "Authorization": "Bearer " + account["api_key"].strip(),
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-            "User-Agent": CODEX_USER_AGENT,
-            "originator": CODEX_ORIGINATOR,
-            "session_id": session_id,
-            "x-client-request-id": session_id,
-        },
+        headers={"Authorization": "Bearer " + account["api_key"].strip(), **headers},
     )
     try:
         resp = urllib.request.urlopen(req, timeout=TIMEOUT)
@@ -367,7 +496,7 @@ def run_test(cfg, index, emit=None):
 
     try:
         with resp:
-            for line in resp:
+            for line in decoded_lines(resp):
                 line = line.decode("utf-8", "replace").rstrip("\r\n")
                 if line.startswith("data:"):
                     data_lines.append(line[5:].lstrip(" "))

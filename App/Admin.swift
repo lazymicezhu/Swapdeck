@@ -30,6 +30,8 @@ struct ServerAccount: Identifiable, Hashable {
     var rateLimitReset: Date?
     var lastUsed: Date?
     var groupIDs: [Int]
+    /// The proxy its requests go out through; nil goes out from the server's own address.
+    var proxyID: Int?
     var fiveHour: ServerWindow?
     var sevenDay: ServerWindow?
     var todayRequests: Int?
@@ -341,7 +343,7 @@ final class AdminStore {
             planType: text(credentials["plan_type"]) ?? text(row["parent_plan_type"]),
             subscriptionExpires: date(credentials["subscription_expires_at"]) ?? date(row["parent_subscription_expires_at"]),
             expiresAt: date(row["expires_at"]), rateLimitReset: date(row["rate_limit_reset_at"]), lastUsed: date(row["last_used_at"]),
-            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int))
+            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int), proxyID: Sub2API.int(row["proxy_id"]))
     }
 
     private static func window(_ value: Any?) -> ServerWindow? {

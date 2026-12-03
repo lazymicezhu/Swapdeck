@@ -61,11 +61,11 @@ enum CheckFiles {
         UserDefaults.standard.set(true, forKey: done)
     }
 
-    nonisolated static func process(_ args: [String], fingerprint: Bool = false) -> Process {
+    nonisolated static func process(_ args: [String], fingerprint: Bool = false, extra: [String: String] = [:]) -> Process {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: fingerprint ? venvPython : "/usr/bin/python3")
         p.arguments = [fingerprint ? fingerprintScript : script] + args
-        var env = ProcessInfo.processInfo.environment
+        var env = ProcessInfo.processInfo.environment.merging(extra) { _, new in new }
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
         p.environment = env
@@ -105,8 +105,18 @@ struct CheckRecord: Decodable, Identifiable, Hashable {
     let reply: String?
     let time: String
     var mark: String?
+    /// The time zone the request claimed, and the exit it was matched to (older records have none).
+    let timezone: String?
+    let exit_ip: String?
+    let exit_place: String?
 
     var id: String { "\(time)|\(account)" }
+    /// "Pacific/Honolulu · 72.253.104.90（艾亚, 夏威夷州, 美国）", for a tooltip.
+    var exitText: String? {
+        guard let timezone else { return nil }
+        guard let exit_ip else { return "\(timezone)（快照默认）" }
+        return "\(timezone) · \(exit_ip)" + (exit_place.map { "（\($0)）" } ?? "")
+    }
     var date: Date? { AdminStore.date(time) }
     /// The one-account group ran out of quota (503): says nothing about the account.
     var quota: Bool { !ok && (status == 503 || (error ?? "").lowercased().contains("service temporarily unavailable")) }
@@ -168,7 +178,7 @@ private struct KeyFile: Decodable { let accounts: [KeyEntry] }
 
 /// A check in progress, or the one just finished, for one account.
 struct CheckLive: Hashable {
-    enum Phase: Hashable { case idle, connecting, waiting, thinking, replying }
+    enum Phase: Hashable { case idle, locating, connecting, waiting, thinking, replying }
     struct Round: Hashable { var count = 0; var expected = 300; var done = false; var failed = false }
 
     var phase = Phase.idle
@@ -178,11 +188,14 @@ struct CheckLive: Hashable {
     var fingerprinting = false
     var rounds = [Round(), Round(), Round()]
     var fingerprintError: String?
+    /// The check last started here was the fingerprint (nil: none this session, go by the records' times).
+    var lastFingerprint: Bool?
 
     var running: Bool { phase != .idle }
     var phaseText: String {
         switch phase {
         case .idle: return ""
+        case .locating: return "查出口时区"
         case .connecting: return "连接中"
         case .waiting: return "等待响应"
         case .thinking: return "思考中"
@@ -288,8 +301,8 @@ final class CheckStore {
 
     /// Ends every check now running. What an account had already answered is kept; the rest is left as it was.
     func stop() {
-        guard !processes.isEmpty else { return }
-        stopping = true
+        guard runs > 0 else { return }
+        stopping = true  // also keeps a Ciallo run still looking up exits from starting
         for process in processes where process.isRunning { process.terminate() }
     }
 
@@ -307,14 +320,25 @@ final class CheckStore {
         guard !targets.isEmpty else { return }
         for target in targets {
             var state = live[target.name] ?? CheckLive()
-            state.phase = .connecting; state.reply = ""; state.firstToken = nil; state.error = nil
+            state.phase = .locating; state.reply = ""; state.firstToken = nil; state.error = nil; state.lastFingerprint = false
             live[target.name] = state
         }
         let byIndex = Dictionary(uniqueKeysWithValues: targets.map { ($0.index, $0.name) })
-        let process = CheckFiles.process(["--events"] + targets.map { String($0.index) })
-        processes.append(process)
         runs += 1
         Task {
+            // Each account claims the time zone of the IP its requests leave from.
+            let (exits, problems) = await CheckExits.lookup(targets.map(\.name))
+            if stopping {
+                runs -= 1
+                for name in byIndex.values where live[name]?.phase == .locating { live[name]?.phase = .idle }
+                if runs == 0 { stopping = false }
+                return
+            }
+            if !problems.isEmpty { say("这些账号用快照默认时区：" + problems.joined(separator: "；")) }
+            let json = (try? JSONEncoder().encode(exits)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+            for name in byIndex.values where live[name]?.phase == .locating { live[name]?.phase = .connecting }
+            let process = CheckFiles.process(["--events"] + targets.map { String($0.index) }, extra: ["CIALLO_EXITS": json])
+            processes.append(process)
             let stderr = await stream(process) { event in
                 self.cialloEvent(event, names: byIndex)
             }
@@ -323,7 +347,7 @@ final class CheckStore {
                 live[name]?.phase = .idle
                 if !stopping { live[name]?.error = "检测脚本意外退出。" + stderr }
             }
-            if processes.isEmpty { stopping = false }
+            if runs == 0 { stopping = false }
             await load()
             // What the check used shows on the server right away, not at the next minute.
             await AdminStore.shared.refresh()
@@ -367,7 +391,7 @@ final class CheckStore {
         guard !targets.isEmpty else { return }
         for target in targets {
             var state = live[target.name] ?? CheckLive()
-            state.fingerprinting = true; state.rounds = [.init(), .init(), .init()]; state.fingerprintError = nil
+            state.fingerprinting = true; state.rounds = [.init(), .init(), .init()]; state.fingerprintError = nil; state.lastFingerprint = true
             live[target.name] = state
         }
         fingerprintStatus = "正在准备指纹参考库…"
@@ -385,7 +409,7 @@ final class CheckStore {
                 live[name]?.fingerprinting = false
                 if !stopping { live[name]?.fingerprintError = "指纹检测脚本意外退出。" + stderr }
             }
-            if processes.isEmpty { stopping = false }
+            if runs == 0 { stopping = false }
             await load()
             // What the check used shows on the server right away, not at the next minute.
             await AdminStore.shared.refresh()

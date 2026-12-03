@@ -726,7 +726,8 @@ private struct AccountRow: View {
     }
 }
 
-/// An open row: only what a check leaves to judge — the reply and its mark, and the fingerprint's answer.
+/// An open row: what the check last run leaves to judge — the Ciallo reply and its mark, or the fingerprint's
+/// answer, never both (the other one is in 详情).
 private struct RowResult: View {
     let account: SiteAccount
     let marked: () -> Void
@@ -737,29 +738,34 @@ private struct RowResult: View {
     var body: some View {
         let live = checks.live[account.name] ?? CheckLive()
         let record = checks.latestFingerprint[account.name]
+        let ciallo = checks.latest[account.name]
+        let showsFingerprint = live.lastFingerprint
+            ?? (record != nil && (ciallo == nil || (record?.date ?? .distantPast) > (ciallo?.date ?? .distantPast)))
         VStack(alignment: .leading, spacing: 10) {
-            CheckReply(account: account, timed: false, marked: marked)
-            if live.fingerprinting {
-                FingerprintProgress(live: live)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Group {
-                    if live.fingerprinting {
-                        Text(checks.fingerprintStatus ?? "指纹采样中…").foregroundStyle(.secondary)
-                    } else if let error = live.fingerprintError ?? record?.error {
-                        Text("指纹失败：\(error)").foregroundStyle(Palette.warn).help(error)
-                    } else if let record, let text = SiteText.fingerprint(record) {
-                        Text("指纹 \(text)").foregroundStyle(record.match == false ? Palette.alarm : Color.secondary)
-                            .help(SiteText.fingerprintHelp(record))
-                    } else if checks.latest[account.name] == nil && !live.running {
-                        Text(account.checkable ? "还没有检测过" : "只支持 OpenAI 账号").foregroundStyle(.secondary)
-                    }
-                }
-                .font(.system(size: 11)).monospacedDigit().lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 4)
-                SiteLink(title: "详情") { SiteWindow.shared.show(account.name) }
+            if showsFingerprint {
+                if live.fingerprinting { FingerprintProgress(live: live) }
+                fingerprint(live, record)
+            } else if live.running || live.error != nil || ciallo != nil {
+                CheckReply(account: account, timed: false, marked: marked)
+            } else {
+                Text(account.checkable ? "还没有检测过" : "只支持 OpenAI 账号")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
+    }
+
+    @ViewBuilder private func fingerprint(_ live: CheckLive, _ record: FingerprintRecord?) -> some View {
+        Group {
+            if live.fingerprinting {
+                Text(checks.fingerprintStatus ?? "指纹采样中…").foregroundStyle(.secondary)
+            } else if let error = live.fingerprintError ?? record?.error {
+                Text("指纹失败：\(error)").foregroundStyle(Palette.warn).help(error)
+            } else if let record, let text = SiteText.fingerprint(record) {
+                Text("指纹 \(text)").foregroundStyle(record.match == false ? Palette.alarm : Color.secondary)
+                    .help(SiteText.fingerprintHelp(record))
+            }
+        }
+        .font(.system(size: 11)).monospacedDigit().lineLimit(1).truncationMode(.middle)
     }
 }
 
@@ -797,7 +803,8 @@ struct CheckReply: View {
                             Text([record.first_token.map { String(format: "首字 %.1fs", $0) }, record.total.map { String(format: "共 %.1fs", $0) }, record.date.map(SiteText.ago)]
                                 .compactMap { $0 }.joined(separator: " · "))
                                 .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-                                .help([record.model, record.effort].compactMap { $0 }.joined(separator: " · "))
+                                .help([[record.model, record.effort].compactMap { $0 }.joined(separator: " · "), record.exitText.map { "时区 " + $0 }]
+                                    .compactMap { $0 }.joined(separator: "\n"))
                         }
                         Spacer(minLength: 4)
                         if record.ok {
