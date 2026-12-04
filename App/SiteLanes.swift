@@ -2,8 +2,8 @@ import SwiftUI
 import AppKit
 
 /// Ciallo's swimlanes, in the 站点详情 window: one lane per account on a shared time axis, a mark for every
-/// Ciallo check (ink for 正常, red for 异常, orange for a failed request), a faint band while the last verdict
-/// holds, and fingerprints on a thinner track underneath. Hover a mark to read it; click a lane to open it.
+/// Ciallo check (ink for 正常, red for 异常), a faint band while the last verdict holds, and fingerprints on a
+/// thinner track underneath. Checks and fingerprints that failed are left out. Hover a mark to read it; click a lane to open it.
 struct CheckLanes: View {
     let accounts: [SiteAccount]
     /// Clicking a lane opens that account (概览 only).
@@ -18,9 +18,9 @@ struct CheckLanes: View {
     var body: some View {
         let lanes = accounts.map { account in
             Lane(account: account,
-                 checks: checks.records(for: account.name).filter { $0.date != nil }
+                 checks: checks.records(for: account.name).filter { $0.date != nil && $0.verdict != .failed && $0.verdict != .quota }
                     .sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) },
-                 prints: checks.fingerprints.filter { $0.account == account.name && $0.date != nil })
+                 prints: checks.fingerprints.filter { $0.account == account.name && $0.date != nil && $0.error == nil && $0.prediction != nil })
         }
         let oldest = lanes.compactMap { $0.checks.first?.date }.min()
         VStack(alignment: .leading, spacing: 0) {
@@ -297,23 +297,15 @@ private struct LaneTrack: View {
                 for (record, date) in dated where date >= start && date <= end {
                     let x = Self.x(date, start: start, end: end, width: width)
                     let on = hover?.key == Self.key(record)
-                    switch record.verdict {
-                    case .failed, .quota:
-                        let r: CGFloat = on ? 3.5 : 2.6
-                        context.fill(Path(ellipseIn: CGRect(x: x - r, y: main - r, width: r * 2, height: r * 2)), with: .color(Palette.warn))
-                    default:
-                        let w: CGFloat = on ? 5 : 3.5, h: CGFloat = on ? 18 : 13
-                        let color = record.verdict == .normal ? Color.primary : record.verdict == .abnormal ? Palette.alarm : Color.secondary.opacity(0.6)
-                        context.fill(Path(roundedRect: CGRect(x: x - w / 2, y: main - h / 2, width: w, height: h), cornerRadius: w / 2), with: .color(color))
-                    }
+                    let w: CGFloat = on ? 5 : 3.5, h: CGFloat = on ? 18 : 13
+                    let color = record.verdict == .normal ? Color.primary : record.verdict == .abnormal ? Palette.alarm : Color.secondary.opacity(0.6)
+                    context.fill(Path(roundedRect: CGRect(x: x - w / 2, y: main - h / 2, width: w, height: h), cornerRadius: w / 2), with: .color(color))
                 }
                 for print in lane.prints {
                     guard let date = print.date, date >= start, date <= end else { continue }
                     let x = Self.x(date, start: start, end: end, width: width)
                     let r: CGFloat = hover?.key == Self.key(print) ? 5 : 3.8
-                    if print.error != nil || print.prediction == nil {
-                        context.fill(Path(ellipseIn: CGRect(x: x - r * 0.7, y: low - r * 0.7, width: r * 1.4, height: r * 1.4)), with: .color(Palette.warn))
-                    } else if print.match == false {
+                    if print.match == false {
                         context.fill(Path { p in
                             p.move(to: CGPoint(x: x, y: low - r)); p.addLine(to: CGPoint(x: x + r, y: low + r)); p.addLine(to: CGPoint(x: x - r, y: low + r)); p.closeSubpath()
                         }, with: .color(Palette.alarm))
@@ -386,7 +378,6 @@ private struct LaneLegend: View {
             item(Capsule().fill(Color.primary).frame(width: 3.5, height: 11), "正常")
             item(Capsule().fill(Palette.alarm).frame(width: 3.5, height: 11), "异常")
             item(Capsule().fill(Color.secondary.opacity(0.6)).frame(width: 3.5, height: 11), "待标记")
-            item(Circle().fill(Palette.warn).frame(width: 5.5, height: 5.5), "失败")
             item(Rectangle().fill(Color.primary.opacity(0.55)).frame(width: 6, height: 6).rotationEffect(.degrees(45)), "指纹一致")
             item(Image(systemName: "triangle.fill").font(.system(size: 7)).foregroundStyle(Palette.alarm), "指纹不一致")
             Spacer(minLength: 0)

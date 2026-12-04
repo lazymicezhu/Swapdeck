@@ -244,7 +244,7 @@ final class ClaudeStore {
         guard !refreshing else { return }
         refreshing = true
         configVersion += 1
-        for provider in providers { await refresh(provider) }
+        for provider in providers where provider.subscription != true { await refresh(provider) }
         await UsageStore.shared.refreshClaudeCode()
         refreshing = false
         refreshedAt = Date()

@@ -29,6 +29,9 @@ struct SitePage: View {
             .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, WindowManager.dockClear)
         }
         .scrollIndicators(.never)
+        // A click anywhere a button or a row does not take folds every open row away.
+        .contentShape(Rectangle())
+        .onTapGesture(perform: collapse)
         .siteManagement(signingIn: $signingIn, confirmCleanup: $confirmCleanup)
         .onChange(of: checks.live) { old, new in
             guard !runner.quiet else { return }
@@ -74,7 +77,7 @@ struct SitePage: View {
                 ForEach(Array(all.enumerated()), id: \.element.id) { index, account in
                     if index > 0 { Hairline() }
                     AccountRow(account: account, open: opened.contains(account.name) || pinned == index,
-                               toggle: { toggle(account.name) }, marked: { settle(account.name) })
+                               toggle: { toggle(account.name) }, collapse: collapse, marked: { settle(account.name) })
                         .background(selection.expanded && selection.account == account.name ? Color.primary.opacity(0.05) : Color.clear)
                         .contextMenu { SiteAccountMenu(account: account) }
                 }
@@ -86,14 +89,22 @@ struct SitePage: View {
         }
     }
 
-    /// With 详情 open a row picks what it shows (the same row again: back to 概览); otherwise it opens its last result.
+    /// With 详情 open a row picks what it shows (the same row again: back to 概览); otherwise it opens its last
+    /// result alone, every other row folding away — or, open already, it folds with them.
     private func toggle(_ name: String) {
         if selection.expanded {
             selection.account = selection.account == name ? nil : name
             return
         }
-        auto.remove(name)
-        withAnimation(.snappy(duration: 0.24)) { opened.formSymmetricDifference([name]) }
+        let was = opened.contains(name)
+        auto.removeAll()
+        withAnimation(.snappy(duration: 0.24)) { opened = was ? [] : [name] }
+    }
+
+    private func collapse() {
+        guard !opened.isEmpty else { return }
+        auto.removeAll()
+        withAnimation(.snappy(duration: 0.24)) { opened.removeAll() }
     }
 
     /// Marked: a row that opened by itself has done its job.
@@ -535,16 +546,16 @@ struct SiteAccount: Identifiable {
 }
 
 /// One of an account's two lights, which keep their places beside its two lines. The upper one is the group:
-/// black while the account is in ChatGPT, red once it was taken out. The lower one is the last Ciallo: green for
+/// black while the account is in ChatGPT, grey once it was taken out. The lower one is the last Ciallo: green for
 /// 正常, yellow for 异常, a faint ring before any. A paused or switched-off account shows neither, unless it is
-/// also out of the group, when only the red stays.
+/// also out of the group, when only the grey stays.
 struct VerdictDot: View {
     enum Slot { case group, verdict }
     let account: SiteAccount
     let slot: Slot
     private var checks = CheckStore.shared
 
-    static let red = Palette.alarm
+    static let grey = Color(light: 0xAEAEB2, dark: 0x636366)
     static let yellow = Color(light: 0xF2B200, dark: 0xFFD23F)
     static let green = Color(light: 0x30B14F, dark: 0x3DD66B)
 
@@ -556,7 +567,7 @@ struct VerdictDot: View {
             case .group:
                 switch account.inService {
                 case true? where !account.idle: Circle().fill(Color.primary)
-                case false?: Circle().fill(Self.red)
+                case false?: Circle().fill(Self.grey)
                 default: Color.clear
                 }
             case .verdict:
@@ -651,12 +662,13 @@ private struct AccountRow: View {
     let account: SiteAccount
     let open: Bool
     let toggle: () -> Void
+    let collapse: () -> Void
     let marked: () -> Void
     private var checks = CheckStore.shared
     private var runner = SiteRunner.shared
 
-    init(account: SiteAccount, open: Bool, toggle: @escaping () -> Void, marked: @escaping () -> Void) {
-        self.account = account; self.open = open; self.toggle = toggle; self.marked = marked
+    init(account: SiteAccount, open: Bool, toggle: @escaping () -> Void, collapse: @escaping () -> Void, marked: @escaping () -> Void) {
+        self.account = account; self.open = open; self.toggle = toggle; self.collapse = collapse; self.marked = marked
     }
 
     var body: some View {
@@ -722,6 +734,9 @@ private struct AccountRow: View {
             if open {
                 RowResult(account: account, marked: marked)
                     .padding(.leading, 27).padding(.trailing, 14).padding(.bottom, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: collapse)
                     .transition(.opacity)
             }
         }

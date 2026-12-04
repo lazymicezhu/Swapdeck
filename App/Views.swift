@@ -838,8 +838,11 @@ private struct ClaudeCase: View {
     @State private var deleting: ClaudeProvider?
     @State private var adding = false
 
+    /// Subscriptions kept only for their spend record (claude-pro) can't be switched to, so they stay off this page; 用量 still shows them.
+    private var switchable: [ClaudeProvider] { store.providers.filter { $0.subscription != true } }
+
     private var cards: [CardModel] {
-        store.providers.map { provider in
+        switchable.map { provider in
             let amount = store.balances[provider.id].map { Fmt.yuanDown($0.credit * provider.cnyPerUnit, 2) }
             // A seat with 5-hour / weekly limits reads like a ChatGPT account; a pay-as-you-go key shows its balance.
             let body: CardModel.Body = store.quotas[provider.id].map { .quota(plan: $0.plan, five: $0.fiveHour, week: $0.week, credits: nil) }
@@ -853,7 +856,7 @@ private struct ClaudeCase: View {
 
     var body: some View {
         CaseLayout {
-            if store.providers.isEmpty {
+            if switchable.isEmpty {
                 Text("还没有中转。添加一个 Anthropic 兼容的地址和 Key。")
                     .font(.system(size: 12.5)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity).padding(.top, 80)
