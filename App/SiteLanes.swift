@@ -6,29 +6,34 @@ import AppKit
 /// thinner track underneath. Checks and fingerprints that failed are left out. Hover a mark to read it; click a lane to open it.
 struct CheckLanes: View {
     let accounts: [SiteAccount]
+    /// Lanes made elsewhere (用量's CLI fingerprints) instead of the relay's accounts.
+    private let given: [Lane]?
     /// Clicking a lane opens that account (概览 only).
     var opens = true
+    /// Where the right edge rests, for an account whose records stopped (已移除): its last record rather than now.
+    var until: Date? = nil
     @State private var hover: LaneHover?
     @State private var scroll = LaneScroll()
     private var checks = CheckStore.shared
 
-    init(accounts: [SiteAccount], opens: Bool = true) { self.accounts = accounts; self.opens = opens }
+    init(accounts: [SiteAccount], opens: Bool = true, until: Date? = nil) { self.accounts = accounts; self.given = nil; self.opens = opens; self.until = until }
+    init(lanes: [Lane]) { self.accounts = []; self.given = lanes; self.opens = false }
 
     // Nothing here reads how far the lanes are scrolled: sliding them redraws the axis and the rows, not this.
     var body: some View {
-        let lanes = accounts.map { account in
+        let lanes = given ?? accounts.map { account in
             Lane(account: account,
                  checks: checks.records(for: account.name).filter { $0.date != nil && $0.verdict != .failed && $0.verdict != .quota }
                     .sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) },
                  prints: checks.fingerprints.filter { $0.account == account.name && $0.date != nil && $0.error == nil && $0.prediction != nil })
         }
-        let oldest = lanes.compactMap { $0.checks.first?.date }.min()
+        let oldest = given == nil ? lanes.compactMap { $0.checks.first?.date }.min() : lanes.compactMap { $0.prints.compactMap(\.date).min() }.min()
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "检测记录") {
                 HStack(spacing: 12) {
                     ForEach(LaneSpan.allCases, id: \.self) { item in
-                        // Choosing a span, the one in use included, comes back to now.
-                        Button(item.title) { scroll.span = item; scroll.back = 0 }
+                        // Choosing a span, the one in use included, comes back to now (or the last record).
+                        Button(item.title) { scroll.span = item; scroll.back = scroll.home }
                             .buttonStyle(.plain)
                             .font(.system(size: 11, weight: scroll.span == item ? .semibold : .regular))
                             .foregroundStyle(scroll.span == item ? Color.primary : Color.secondary)
@@ -44,7 +49,7 @@ struct CheckLanes: View {
                     LaneRow(lane: lane, scroll: scroll, hover: $hover)
                         .frame(height: lane.prints.isEmpty ? 40 : 48)
                         .contentShape(Rectangle())
-                        .onTapGesture { if opens { SiteSelection.shared.account = lane.account.name } }
+                        .onTapGesture { if opens { SiteSelection.shared.account = lane.id } }
                 }
                 Hairline()
                 Group {
@@ -66,6 +71,7 @@ struct CheckLanes: View {
                 .onEnded { _ in scroll.grabbed = nil })
         }
         .onChange(of: oldest, initial: true) { scroll.oldest = oldest }
+        .onChange(of: until, initial: true) { scroll.until = until; scroll.back = scroll.home }
         .onAppear { scroll.start() }
         .onDisappear { scroll.stop() }
     }
@@ -79,12 +85,20 @@ final class LaneScroll {
     @ObservationIgnored var inside = false
     @ObservationIgnored var width: CGFloat = 400
     @ObservationIgnored var oldest: Date?
+    /// The last record of an account that has stopped: the right edge comes back to just after it instead of now.
+    @ObservationIgnored var until: Date?
     @ObservationIgnored var grabbed: TimeInterval?
     @ObservationIgnored private var monitor: Any?
     /// A trackpad gesture goes one way from its first move to the end of its glide: along the lanes, or down the page.
     @ObservationIgnored private var sideways: Bool?
 
     var end: Date { Date().addingTimeInterval(-back) }
+
+    /// How far back the right edge rests: now, or a little past the last record.
+    var home: TimeInterval {
+        guard let until else { return 0 }
+        return max(0, Date().timeIntervalSince(until) - span.seconds * 0.05)
+    }
 
     func start() {
         guard monitor == nil else { return }
@@ -103,7 +117,7 @@ final class LaneScroll {
 
     /// Pulling the lanes to the right shows what came before, as far as the oldest check at mid-axis.
     private func move(to value: TimeInterval) {
-        let limit = max(0, Date().timeIntervalSince(oldest ?? Date()) - span.seconds / 2)
+        let limit = max(home, Date().timeIntervalSince(oldest ?? Date()) - span.seconds / 2)
         let next = max(0, min(limit, value))
         if next != back { back = next }
     }
@@ -174,10 +188,21 @@ enum LaneSpan: CaseIterable {
 
 struct Lane: Identifiable {
     static let header: CGFloat = 132
-    let account: SiteAccount
+    let id: String
+    let label: String
+    let mail: String
+    /// Under the pointer on the lane's name.
+    let tip: String
     let checks: [CheckRecord]
     let prints: [FingerprintRecord]
-    var id: String { account.name }
+
+    init(account: SiteAccount, checks: [CheckRecord], prints: [FingerprintRecord]) {
+        self.init(id: account.name, label: account.label, mail: account.mail, tip: account.name, checks: checks, prints: prints)
+    }
+
+    init(id: String, label: String, mail: String = "", tip: String, checks: [CheckRecord] = [], prints: [FingerprintRecord]) {
+        self.id = id; self.label = label; self.mail = mail; self.tip = tip; self.checks = checks; self.prints = prints
+    }
 }
 
 struct LaneHover: Equatable {
@@ -224,21 +249,28 @@ private struct LaneHeader: View {
     var body: some View {
         let shown = lane.checks.filter { ($0.date ?? .distantPast) >= start && ($0.date ?? .distantPast) <= end }
         let good = shown.filter { $0.verdict == .normal }.count, bad = shown.filter { $0.verdict == .abnormal }.count
+        let printed = lane.prints.filter { ($0.date ?? .distantPast) >= start && ($0.date ?? .distantPast) <= end }
+        let same = printed.filter { $0.match != false }.count, differ = printed.filter { $0.match == false }.count
         VStack(alignment: .leading, spacing: 2) {
-            let label = Text(lane.account.label).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+            let label = Text(lane.label).font(.system(size: 12, weight: .semibold)).lineLimit(1)
             // The mailbox name is shown whole or not at all: squeezed, it is a stray letter.
             ViewThatFits(in: .horizontal) {
-                if !lane.account.mail.isEmpty {
+                if !lane.mail.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         label
-                        Text(lane.account.mail).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                        Text(lane.mail).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     .fixedSize()
                 }
                 label
             }
             Group {
-                if shown.isEmpty {
+                if shown.isEmpty, !printed.isEmpty, lane.checks.isEmpty {
+                    // A lane of fingerprints only (用量's CLI checks).
+                    Text(same > 0 || differ == 0 ? "指纹一致 \(same)" : "").foregroundStyle(.secondary)
+                        + Text(same > 0 && differ > 0 ? " · " : "").foregroundStyle(.secondary)
+                        + Text(differ > 0 ? (same > 0 ? "不一致 \(differ)" : "指纹不一致 \(differ)") : "").foregroundStyle(Palette.alarm)
+                } else if shown.isEmpty {
                     Text("这段时间没有检测").foregroundStyle(.tertiary)
                 } else {
                     Text(good > 0 || bad == 0 ? "正常 \(good)" : "").foregroundStyle(.secondary)
@@ -249,7 +281,7 @@ private struct LaneHeader: View {
             .font(.system(size: 10.5)).monospacedDigit().lineLimit(1)
         }
         .padding(.leading, 14).padding(.trailing, 8)
-        .help(lane.account.name)
+        .help(lane.tip)
     }
 }
 
@@ -340,7 +372,7 @@ private struct LaneTrack: View {
 
     /// The mark nearest the pointer, if one is within a few points of it.
     private func nearest(_ point: CGPoint, width: CGFloat, main: CGFloat, low: CGFloat) -> LaneHover? {
-        let name = lane.account.label
+        let name = lane.label
         func when(_ date: Date) -> String {
             date.formatted(.dateTime.month(.defaultDigits).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
         }

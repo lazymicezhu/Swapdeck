@@ -194,6 +194,53 @@ def rename_accounts(renames):
     return count
 
 
+def forget_accounts(names):
+    """彻底删除已移除账号在本机的一切：Key、历史、指纹记录和人工标记。改之前各留一份 .bak-forget。"""
+    names = {str(n) for n in names if str(n)}
+    if not names:
+        return 0
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+
+    def backup(path, private=False):
+        if path.exists():
+            copy = path.with_name(f"{path.name}.bak-forget-{stamp}")
+            shutil.copy2(path, copy)
+            if private:
+                os.chmod(copy, 0o600)
+
+    cfg = read_config_raw()
+    kept = [a for a in cfg.get("accounts", []) if a.get("name") not in names]
+    if len(kept) != len(cfg.get("accounts", [])):
+        backup(CONFIG_PATH, private=True)
+        cfg["accounts"] = kept
+        write_json(CONFIG_PATH, cfg, private=True)
+
+    removed = 0
+    for path in (HISTORY_PATH, HERE / "fingerprint.jsonl"):
+        if not path.exists():
+            continue
+        lines = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                if json.loads(line).get("account") in names:
+                    removed += 1
+                    continue
+            except Exception:
+                pass
+            lines.append(line)
+        backup(path)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        os.replace(tmp, path)
+
+    marks = read_marks()
+    left = {k: v for k, v in marks.items() if k.partition("|")[2] not in names}
+    if left != marks:
+        backup(MARKS_PATH)
+        write_json(MARKS_PATH, left)
+    return removed
+
+
 def load_config():
     cfg = read_config_raw()
     accounts = [a for a in cfg.get("accounts", []) if str(a.get("api_key", "")).strip()]
@@ -948,6 +995,9 @@ def main(args):
         return 0
     if args and args[0] == "--rename-accounts":
         print(json.dumps({"renamed": rename_accounts(json.loads(sys.stdin.read() or "{}"))}))
+        return 0
+    if args and args[0] == "--forget-accounts":
+        print(json.dumps({"removed": forget_accounts(json.loads(sys.stdin.read() or "[]"))}))
         return 0
     if args and args[0] == "--mark":
         if len(args) < 4:

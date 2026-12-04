@@ -188,5 +188,7 @@ final class AntigravityStore {
             live = false
             error = err.message
         }
+        // 用量's Antigravity tokens, read on the same beat as the quota (as Claude's and Codex's are).
+        await UsageStore.shared.refreshAntigravity()
     }
 }

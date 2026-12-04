@@ -56,7 +56,7 @@ struct SiteDetailView: View {
             Rectangle().fill(Color.primary.opacity(0.07)).frame(width: 1)
             ScrollView {
                 Group {
-                    if let name = selection.account, let account = all.first(where: { $0.name == name }) {
+                    if let name = selection.account, let account = all.first(where: { $0.name == name }) ?? SiteAccount.removed.first(where: { $0.name == name }) {
                         VStack(alignment: .leading, spacing: 10) {
                             Button { selection.account = nil } label: {
                                 HStack(spacing: 3) {
@@ -221,9 +221,12 @@ private struct OverviewPane: View {
                     }
                 }
             }
+            if let note = admin.usersNote {
+                Text(note).font(.system(size: 11)).foregroundStyle(Palette.warn).padding(.bottom, 6)
+            }
             SiteSheet {
                 if admin.ranking.isEmpty {
-                    Text("这段时间没有用量").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Text(admin.usersNote == nil ? "还没有用户" : "读不到用户").font(.system(size: 11.5)).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 11)
                 } else {
                     let top = admin.ranking.first?.cost ?? 0
@@ -436,6 +439,12 @@ private struct AccountPane: View {
                         }
                     }
                     Text(account.name).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1).textSelection(.enabled)
+                    if account.gone {
+                        Text(goneTag).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 9).padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.primary.opacity(0.07)))
+                            .padding(.top, 3)
+                    }
                 }
                 Spacer(minLength: 12)
                 if account.checkable {
@@ -459,10 +468,31 @@ private struct AccountPane: View {
                 .padding(.top, 22)
                 facts(server).padding(.top, 14)
             }
-            if account.checkable { CheckLanes(accounts: [account], opens: false).padding(.top, 26) }
+            if account.checkable || account.gone { CheckLanes(accounts: [account], opens: false, until: account.gone ? account.lastSeen : nil).padding(.top, 26) }
             ciallo(live).padding(.top, 26)
             fingerprint(live).padding(.top, 26)
+            if account.gone {
+                HStack(spacing: 12) {
+                    Text("不会再检测，也没有配额").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    Spacer(minLength: 8)
+                    Button { RemovedAccounts.confirmForget([account]) } label: {
+                        Text("彻底删除记录").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.alarm)
+                            .padding(.horizontal, 12).padding(.vertical, 4)
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.alarm.opacity(0.45), lineWidth: 0.5))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("删掉本机为它留着的 Key、检测记录、指纹记录和标记")
+                }
+                .padding(.top, 22)
+            }
         }
+    }
+
+    /// 12/3 从服务器移除 · 检测记录留在本机
+    private var goneTag: String {
+        if let since = account.removed ?? nil { return "\(SiteText.day(since)) 从服务器移除 · 检测记录留在本机" }
+        return "已从服务器移除 · 检测记录留在本机"
     }
 
     // MARK: Facts
@@ -516,7 +546,9 @@ private struct AccountPane: View {
                 open > 0 ? "待标记 \(open)" : nil] as [String?]).compactMap { $0 }.joined(separator: " · ")
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "Ciallo", note: note) { Text("\(checks.model) · \(checks.effort)").monospacedDigit() }
-            if !account.checkable && records.isEmpty {
+            if account.gone && records.isEmpty {
+                quiet("没有 Ciallo 记录")
+            } else if !account.checkable && records.isEmpty {
                 quiet("Ciallo 检测只支持 OpenAI 账号")
             } else if records.isEmpty && !live.running {
                 quiet("还没有检测过")
@@ -581,7 +613,7 @@ private struct AccountPane: View {
                     }
                 }
             } else {
-                quiet(!account.checkable ? "指纹检测只支持 OpenAI 账号" : checks.hasFingerprintEnv ? "还没有检测过" : "还没有安装指纹检测环境")
+                quiet(account.gone ? "没有指纹记录" : !account.checkable ? "指纹检测只支持 OpenAI 账号" : checks.hasFingerprintEnv ? "还没有检测过" : "还没有安装指纹检测环境")
             }
         }
     }

@@ -113,11 +113,7 @@ struct UsagePage: View {
             .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, WindowManager.dockClear)
         }
         .scrollIndicators(.never)
-        .task {
-            await usage.refreshClaudeCode()
-            await usage.refreshAccounts()
-            await usage.refreshAntigravity()
-        }
+        // The token scans run on RefreshClock's beat (with each store's refreshAll), not on opening the page.
     }
 
     // MARK: Models and tokens

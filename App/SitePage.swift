@@ -20,11 +20,11 @@ struct SitePage: View {
     private var selection = SiteSelection.shared
 
     var body: some View {
-        let all = SiteAccount.all
+        let all = SiteAccount.all, removed = SiteAccount.removed
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 header(all)
-                if all.isEmpty { SiteEmpty().padding(.top, 28) } else { list(all).padding(.top, 12) }
+                if all.isEmpty && removed.isEmpty { SiteEmpty().padding(.top, 28) } else { list(all, removed).padding(.top, 12) }
             }
             .padding(.horizontal, 18).padding(.top, 6).padding(.bottom, WindowManager.dockClear)
         }
@@ -43,7 +43,8 @@ struct SitePage: View {
             }
         }
         .task {
-            await checks.load()
+            // Read once; after that a finished check and the refresh button read them again, not opening the page.
+            if !checks.loaded { await checks.load() }
         }
     }
 
@@ -71,7 +72,7 @@ struct SitePage: View {
         .padding(.horizontal, 2)
     }
 
-    private func list(_ all: [SiteAccount]) -> some View {
+    private func list(_ all: [SiteAccount], _ removed: [SiteAccount]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             SiteSheet {
                 ForEach(Array(all.enumerated()), id: \.element.id) { index, account in
@@ -80,6 +81,10 @@ struct SitePage: View {
                                toggle: { toggle(account.name) }, collapse: collapse, marked: { settle(account.name) })
                         .background(selection.expanded && selection.account == account.name ? Color.primary.opacity(0.05) : Color.clear)
                         .contextMenu { SiteAccountMenu(account: account) }
+                }
+                if !removed.isEmpty {
+                    if !all.isEmpty { Hairline() }
+                    RemovedGroup(accounts: removed)
                 }
             }
             if !admin.signedIn {
@@ -470,19 +475,46 @@ struct SiteAccount: Identifiable {
     let name: String
     let server: ServerAccount?
     let key: CheckKey?
+    /// Gone from the server, kept here only for its records: when that was seen (nil when it went before Swapdeck looked).
+    var removed: Date?? = nil
+    /// The name its records last gave it, for an account that has neither a server row nor a key.
+    var recorded: String? = nil
     var id: String { name }
+    var gone: Bool { removed != nil }
 
-    /// The server's accounts, then the keys kept here for accounts the server does not list (or before signing in).
+    /// The server's accounts, then the keys kept here for accounts the server does not list. Once the server's
+    /// accounts are read, a key whose account is not among them belongs to 已移除 instead.
     @MainActor static var all: [SiteAccount] {
         let admin = AdminStore.shared, checks = CheckStore.shared
         let keys = Dictionary(checks.keys.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         let onServer = admin.accounts.map { SiteAccount(name: $0.name, server: $0, key: keys[$0.name]) }
+        if RemovedAccounts.known { return onServer }
         let names = Set(admin.accounts.map(\.name))
         return onServer + checks.keys.filter { !names.contains($0.name) }.map { SiteAccount(name: $0.name, server: nil, key: $0) }
     }
 
-    var checkable: Bool { key != nil || server?.platform == "openai" }
-    var label: String { server?.label ?? key?.label ?? name }
+    /// 已移除: accounts with a key or records here that the server, read in full, no longer lists. Newest gone first.
+    @MainActor static var removed: [SiteAccount] {
+        guard RemovedAccounts.known else { return [] }
+        let checks = CheckStore.shared, store = RemovedAccounts.shared
+        let keys = Dictionary(checks.keys.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        var labels: [String: String] = [:]
+        for record in checks.history { labels[record.account] = record.label }
+        for print in checks.fingerprints { if let label = print.label, labels[print.account] == nil { labels[print.account] = label } }
+        return RemovedAccounts.names.map { name in
+            SiteAccount(name: name, server: nil, key: keys[name], removed: .some(store.since(name)), recorded: labels[name])
+        }
+        .sorted { ($0.removed??.timeIntervalSince1970 ?? 0, $0.lastSeen?.timeIntervalSince1970 ?? 0, $1.name) > ($1.removed??.timeIntervalSince1970 ?? 0, $1.lastSeen?.timeIntervalSince1970 ?? 0, $0.name) }
+    }
+
+    /// The newest check or fingerprint kept for it.
+    @MainActor var lastSeen: Date? {
+        let checks = CheckStore.shared
+        return (checks.records(for: name).compactMap(\.date) + checks.fingerprints.filter { $0.account == name }.compactMap(\.date)).max()
+    }
+
+    var checkable: Bool { !gone && (key != nil || server?.platform == "openai") }
+    var label: String { server?.label ?? key?.label ?? recorded ?? name }
     /// The mailbox name, where the account's name or the server gives one besides the label.
     var mail: String {
         func local(_ address: String) -> String { String(address.split(separator: "@").first ?? "") }
@@ -519,7 +551,8 @@ struct SiteAccount: Identifiable {
     }
 
     /// The row's second line: what is wrong with the account if something is, the day its subscription ends otherwise.
-    var line: (text: String, tint: Color?) {
+    @MainActor var line: (text: String, tint: Color?) {
+        if gone { return (removedText, nil) }
         switch state {
         case .local: return ("本地 Key", nil)
         case .failed: return ("错误", Palette.alarm)
@@ -630,7 +663,7 @@ struct QuotaLine: View {
 }
 
 /// A round button on a row: play for Ciallo, the fingerprint for a fingerprint check, a square while its check runs.
-private struct RowButton: View {
+struct RowButton: View {
     let symbol: String
     let mine: Bool
     let enabled: Bool

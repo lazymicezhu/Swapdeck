@@ -25,11 +25,15 @@ struct SwitcherView: View {
     private var antigravity = AntigravityStore.shared
     private var admin = AdminStore.shared
     private var selection = SiteSelection.shared
+    private var usageDetail = UsageDetail.shared
     private var clock = RefreshClock.shared
     @Namespace private var dockSpace
 
-    /// 站点's 详情 is open: the window is wide, with the detail pane to the right of the list.
-    private var showsDetail: Bool { isSite && selection.expanded }
+    /// 站点's 详情 (or 用量's 降智检测) is open: the window is wide, with the detail pane to the right of the list.
+    /// Going between 站点 and 用量 keeps it open and only swaps what it shows.
+    private var showsDetail: Bool {
+        (isSite || (isUsage && AdminStore.available)) && (selection.expanded || usageDetail.expanded)
+    }
     private var isCodex: Bool { tab == SwitcherTab.codex.rawValue }
     private var isAGY: Bool { tab == SwitcherTab.agy.rawValue }
     private var isUsage: Bool { tab == SwitcherTab.usage.rawValue }
@@ -70,9 +74,13 @@ struct SwitcherView: View {
                 .frame(width: WindowManager.page).frame(maxHeight: .infinity)
                 .overlay(alignment: .bottom) { dock.padding(.bottom, WindowManager.dockGap) }
                 if showsDetail {
-                    SiteDetailView()
-                        .frame(width: WindowManager.detail).frame(maxHeight: .infinity)
-                        .transition(.opacity)
+                    // Both panes stay built while the window is wide; going between 站点 and 用量 only shows the other.
+                    ZStack {
+                        detailPane(SiteDetailView(), shown: isSite)
+                        detailPane(UsageDetailView(), shown: !isSite)
+                    }
+                    .frame(width: WindowManager.detail).frame(maxHeight: .infinity)
+                    .transition(.opacity)
                 }
             }
         }
@@ -84,8 +92,12 @@ struct SwitcherView: View {
         .sheet(isPresented: $showSettings) { SettingsSheet() }
         .onChange(of: tab) { _, value in
             UserDefaults.standard.set(value, forKey: "switcher.tab")
-            // Leaving 站点 closes its 详情, so coming back starts from the list.
-            if value != SwitcherTab.site.rawValue { selection.expanded = false }
+            // Between 站点 and 用量 an open pane stays open and shows the other page's; any other page closes it.
+            let open = selection.expanded || usageDetail.expanded
+            let site = value == SwitcherTab.site.rawValue
+            let usage = value == SwitcherTab.usage.rawValue && AdminStore.available
+            selection.expanded = open && site
+            usageDetail.expanded = open && usage
         }
         .onChange(of: selection.expanded) { _, on in if on, !isSite { tab = SwitcherTab.site.rawValue } }
         .onChange(of: showsDetail) { _, on in WindowManager.shared.setExpanded(on) }
@@ -94,6 +106,10 @@ struct SwitcherView: View {
             tab = SwitcherTab.site.rawValue
             WindowManager.shared.setExpanded(true)
         }
+    }
+
+    private func detailPane(_ pane: some View, shown: Bool) -> some View {
+        pane.opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
     }
 
     /// The tabs, in a glass capsule floating over the foot of the page, which scrolls under it: an icon each, the
@@ -112,6 +128,11 @@ struct SwitcherView: View {
                 .buttonStyle(.plain)
                 // 站点 twice opens its 详情 to the right, and twice again closes it.
                 .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    if item == .usage, AdminStore.available {
+                        // 用量 twice opens 降智检测 to the right (Dev edition), and twice again closes it.
+                        usageDetail.expanded ? UsageDetail.shared.close() : UsageDetail.shared.show()
+                        return
+                    }
                     guard item == .site else { return }
                     selection.expanded ? SiteWindow.shared.close() : SiteWindow.shared.show()
                 })
@@ -125,7 +146,7 @@ struct SwitcherView: View {
                         await CheckStore.shared.load()
                         if !admin.signedIn { await admin.detect() }
                     }
-                    if isUsage { await UsageStore.shared.refreshAntigravity() }
+                    if isUsage, AdminStore.available { await CLICheckStore.shared.load() }
                     await clock.beat()
                 }
             }

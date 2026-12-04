@@ -113,6 +113,8 @@ final class AdminStore {
     private(set) var checking = false
 
     private(set) var accounts: [ServerAccount] = []
+    /// The server's accounts were read in full since signing in: only then is an account missing from them gone.
+    private(set) var accountsRead = false
     /// The group named ChatGPT, the one the accounts in real use serve; nil until read or when there is none.
     private(set) var chatGPTGroupID: Int?
     private(set) var overview: ServerOverview?
@@ -120,6 +122,8 @@ final class AdminStore {
     private(set) var ranking: [ServerUserRank] = []
     private(set) var rankingCost = 0.0
     private(set) var rankingRequests = 0
+    /// Why 用户 may be out of date: the last read of the users failed.
+    private(set) var usersNote: String?
     private(set) var recent: [ServerRequest] = []
     var rankDays = 1 { didSet { if rankDays != oldValue { Task { await loadUsers() } } } }
     private(set) var refreshing = false
@@ -194,7 +198,7 @@ final class AdminStore {
         try? Secrets.set([Self.ownAccess: nil, Self.ownRefresh: nil])
         accessKey = Self.ownAccess; refreshKey = Self.ownRefresh
         signedIn = false; email = nil; userID = nil
-        accounts = []; chatGPTGroupID = nil; overview = nil; ranking = []; recent = []
+        accounts = []; accountsRead = false; chatGPTGroupID = nil; overview = nil; ranking = []; usersNote = nil; recent = []
     }
 
     /// An authorized call; an expired access token is renewed once.
@@ -228,6 +232,7 @@ final class AdminStore {
             _ = await (a, b, c, d)
         } while again && signedIn
         await CheckStore.shared.follow(accounts)
+        RemovedAccounts.shared.update()
     }
 
     private var again = false
@@ -280,6 +285,7 @@ final class AdminStore {
             }
         }
         accounts = list
+        accountsRead = true
     }
 
     private func loadOverview() async {
@@ -307,24 +313,42 @@ final class AdminStore {
         }
     }
 
+    /// Every user on the server, each with what they used in the chosen days (0 when nothing). Users deleted on
+    /// the server are left out, their usage too. A read that ends after the days were switched is dropped.
     func loadUsers() async {
         guard signedIn else { return }
+        let days = rankDays
         let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
-        let end = Date(), start = Calendar.current.date(byAdding: .day, value: -(rankDays - 1), to: end) ?? end
+        let end = Date(), start = Calendar.current.date(byAdding: .day, value: -(days - 1), to: end) ?? end
         let range = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
                      URLQueryItem(name: "timezone", value: TimeZone.current.identifier)]
-        async let rank = api("admin/dashboard/users-ranking", query: range + [URLQueryItem(name: "limit", value: "30")])
+        async let people = loadUserList()
+        async let rank = api("admin/dashboard/users-ranking", query: range + [URLQueryItem(name: "limit", value: "500")])
         async let logs = api("admin/usage", query: [URLQueryItem(name: "page", value: "1"), URLQueryItem(name: "page_size", value: "40"),
                                                     URLQueryItem(name: "timezone", value: TimeZone.current.identifier)])
-        if case .success(let data) = await rank {
-            ranking = (data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
-                guard let id = Sub2API.int(row["user_id"]) else { return nil }
-                return ServerUserRank(id: id, email: row["email"] as? String ?? "", username: row["username"] as? String ?? "",
-                                      cost: Sub2API.number(row["actual_cost"]) ?? 0, requests: Sub2API.int(row["requests"]) ?? 0,
-                                      tokens: Sub2API.int(row["tokens"]) ?? 0)
+        let users = await people, ranked = await rank
+        if days == rankDays {
+            switch (users, ranked) {
+            case (.success(let users), .success(let data)):
+                let used = Dictionary((data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
+                    Sub2API.int(row["user_id"]).map { ($0, row) }
+                }, uniquingKeysWith: { a, _ in a })
+                ranking = users.map { user in
+                    var user = user
+                    if let row = used[user.id] {
+                        user.cost = Sub2API.number(row["actual_cost"]) ?? 0
+                        user.requests = Sub2API.int(row["requests"]) ?? 0
+                        user.tokens = Sub2API.int(row["tokens"]) ?? 0
+                    }
+                    return user
+                }
+                .sorted { ($0.cost, $0.requests, $1.display) > ($1.cost, $1.requests, $0.display) }
+                rankingCost = ranking.reduce(0) { $0 + $1.cost }
+                rankingRequests = ranking.reduce(0) { $0 + $1.requests }
+                usersNote = nil
+            case (.failure(let failure), _), (_, .failure(let failure)):
+                usersNote = "读取用户失败：\(failure.message)，下面是上次读到的。"
             }
-            rankingCost = Sub2API.number(data["total_actual_cost"]) ?? 0
-            rankingRequests = Sub2API.int(data["total_requests"]) ?? 0
         }
         if case .success(let data) = await logs {
             recent = Sub2API.list(data).compactMap { row in
@@ -337,6 +361,29 @@ final class AdminStore {
                                      cost: Sub2API.number(row["actual_cost"]) ?? Sub2API.number(row["total_cost"]) ?? 0,
                                      durationMs: Sub2API.int(row["duration_ms"]))
             }
+        }
+    }
+
+    /// The server's users, page by page.
+    private func loadUserList() async -> Result<[ServerUserRank], Sub2API.Failure> {
+        var rows: [[String: Any]] = []
+        for page in 1...20 {
+            let query = [URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "page_size", value: "100")]
+            switch await api("admin/users", query: query) {
+            case .success(let data):
+                let items = Sub2API.list(data)
+                rows += items
+                if items.count < 100 { return .success(Self.users(rows)) }
+            case .failure(let failure): return .failure(failure)
+            }
+        }
+        return .success(Self.users(rows))
+    }
+
+    private static func users(_ rows: [[String: Any]]) -> [ServerUserRank] {
+        rows.compactMap { row in
+            guard let id = Sub2API.int(row["id"]) else { return nil }
+            return ServerUserRank(id: id, email: row["email"] as? String ?? "", username: row["username"] as? String ?? "", cost: 0, requests: 0, tokens: 0)
         }
     }
 

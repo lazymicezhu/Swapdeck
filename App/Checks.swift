@@ -10,7 +10,8 @@ enum CheckFiles {
     nonisolated static var script: String { dir.appendingPathComponent("ciallo.py").path }
     nonisolated static var fingerprintScript: String { dir.appendingPathComponent("fingerprint.py").path }
     nonisolated static var venvPython: String { dir.appendingPathComponent(".venv/bin/python").path }
-    private static let scripts = ["ciallo.py", "fingerprint.py", "setup_fingerprint.sh", "codex_ciallo_context.json"]
+    nonisolated static var cliFingerprintScript: String { dir.appendingPathComponent("cli_fingerprint.py").path }
+    private static let scripts = ["ciallo.py", "fingerprint.py", "cli_fingerprint.py", "setup_fingerprint.sh", "codex_ciallo_context.json"]
     private static let records = ["ciallo.config.json", "history.jsonl", "marks.json", "fingerprint.jsonl", "codex_ciallo_context.json"]
 
     /// The Desktop's Ciallo folder could not be read (no access to Desktop yet); nil once it has been carried over.
@@ -269,6 +270,7 @@ final class CheckStore {
         for record in bundle.history where newest[record.account] == nil { newest[record.account] = record }
         latest = newest
         latestFingerprint = Dictionary(bundle.fingerprints.map { ($0.account, $0) }, uniquingKeysWith: { _, new in new })
+        RemovedAccounts.shared.update()
     }
 
     // MARK: Checking
@@ -450,7 +452,7 @@ final class CheckStore {
 
     /// Runs a script that prints one JSON event per line, handing each to `handle` here. Returns what it wrote to
     /// stderr.
-    private func stream(_ process: Process, handle: @escaping @MainActor ([String: Any]) -> Void) async -> String {
+    func stream(_ process: Process, handle: @escaping @MainActor ([String: Any]) -> Void) async -> String {
         await Task.detached(priority: .userInitiated) {
             let out = Pipe(), err = Pipe()
             process.standardOutput = out; process.standardError = err
@@ -549,6 +551,16 @@ final class CheckStore {
         if account.key != nil, let error = await editKeys({ $0.removeAll { $0.name == account.name } }) { say(error) }
         await load()
         say("已删除 \(account.label)")
+    }
+
+    /// Deletes for good what is kept here for accounts gone from the server: their keys, history, fingerprints and marks.
+    func forget(_ names: [String]) async {
+        guard !busy else { say("检测进行中，稍后再试。"); return }
+        guard let body = try? JSONEncoder().encode(names) else { return }
+        let done = await CheckFiles.run(["--forget-accounts"], input: body)
+        if done.status != 0 { say("删除记录失败：\(done.err)"); return }
+        await load()
+        say(names.count == 1 ? "已删除这个账号的检测记录" : "已删除 \(names.count) 个账号的检测记录")
     }
 
     /// Removes the groups and keys opened on the server for checks, and those keys from the list here.
