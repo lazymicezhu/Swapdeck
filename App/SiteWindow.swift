@@ -422,6 +422,11 @@ private struct AccountPane: View {
     let account: SiteAccount
     private var checks = CheckStore.shared
     private var runner = SiteRunner.shared
+    private var history = UsageHistory.shared
+    @State private var allCiallo = false
+    @State private var allFingerprints = false
+    /// The fingerprint whose candidates are open.
+    @State private var openFingerprint: String?
 
     init(account: SiteAccount) { self.account = account }
 
@@ -466,9 +471,13 @@ private struct AccountPane: View {
                     WindowCard(title: "7 天", window: server.sevenDay)
                 }
                 .padding(.top, 22)
+                UsageOverview(records: history.records(for: server.id)).padding(.top, 26)
                 facts(server).padding(.top, 14)
             }
             if account.checkable || account.gone { CheckLanes(accounts: [account], opens: false, until: account.gone ? account.lastSeen : nil).padding(.top, 26) }
+            if let server = account.server {
+                UsageDetails(records: history.records(for: server.id)).padding(.top, 26)
+            }
             ciallo(live).padding(.top, 26)
             fingerprint(live).padding(.top, 26)
             if account.gone {
@@ -499,18 +508,6 @@ private struct AccountPane: View {
 
     private func facts(_ server: ServerAccount) -> some View {
         var rows: [(String, String, Color?)] = []
-        switch account.state {
-        case .limited(let reset): rows.append(("状态", "限流中，\(ResetText.detail(reset))", Palette.warn))
-        case .failed: rows.append(("状态", server.error.isEmpty ? "错误" : server.error, Palette.alarm))
-        case .paused: rows.append(("状态", "暂停调度", nil))
-        case .off(let text): rows.append(("状态", text, nil))
-        case .fine, .local:
-            rows.append(("状态", "调度中", nil))
-            if !server.error.isEmpty { rows.append(("提示", server.error, Palette.warn)) }
-        }
-        let kind = [account.platform ?? (server.platform == "openai" ? "OpenAI" : server.platform), server.type.isEmpty ? nil : server.type]
-            .compactMap { $0 }.joined(separator: " · ")
-        if !kind.isEmpty { rows.append(("类型", kind, nil)) }
         if let end = server.subscriptionExpires { rows.append(("订阅", SiteText.subscription(end, plan: account.plan), account.expiryTint)) }
         else if let plan = account.plan { rows.append(("订阅", plan, nil)) }
         if let end = server.expiresAt, end != server.subscriptionExpires {
@@ -518,9 +515,6 @@ private struct AccountPane: View {
         }
         rows.append(("今日", [server.todayCost.map(Fmt.usd), server.todayRequests.map { "\($0.formatted()) 次" },
                              server.todayTokens.map { TokenFmt.count(Double($0)) + " tokens" }].compactMap { $0 }.joined(separator: " · ").ifEmpty("—"), nil))
-        if let capacity = server.capacity { rows.append(("并发", "\(server.inUse ?? 0) / \(capacity)", nil)) }
-        if let used = server.lastUsed { rows.append(("最近使用", used.formatted(.dateTime.month(.defaultDigits).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)), nil)) }
-        if account.checkable { rows.append(("检测 Key", account.key != nil ? "已开通，留在本机" : "还没有，第一次检测时自动开通", nil)) }
         return SiteSheet {
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 if index > 0 { Hairline() }
@@ -555,9 +549,13 @@ private struct AccountPane: View {
             } else {
                 SiteSheet {
                     CheckReply(account: account).padding(14)
-                    ForEach(records.prefix(100)) { record in
+                    ForEach(records.prefix(allCiallo ? 100 : 5)) { record in
                         Hairline()
                         HistoryLine(record: record)
+                    }
+                    if records.count > 5 {
+                        Hairline()
+                        more(allCiallo ? "收起" : "显示全部 \(min(records.count, 100)) 条") { allCiallo.toggle() }
                     }
                 }
             }
@@ -567,8 +565,7 @@ private struct AccountPane: View {
     // MARK: 指纹
 
     @ViewBuilder private func fingerprint(_ live: CheckLive) -> some View {
-        let records = checks.fingerprints.filter { $0.account == account.name }.reversed()
-        let latest = checks.latestFingerprint[account.name]
+        let records = Array(checks.fingerprints.filter { $0.account == account.name }.reversed())
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "指纹", note: records.isEmpty ? nil : "\(records.count) 次") {
                 if !checks.hasFingerprintEnv {
@@ -589,33 +586,57 @@ private struct AccountPane: View {
                 }
             } else if let error = live.fingerprintError {
                 SiteSheet { Text("失败：\(error)").font(.system(size: 12)).foregroundStyle(Palette.warn).frame(maxWidth: .infinity, alignment: .leading).padding(14) }
-            } else if let latest {
+            } else if !records.isEmpty {
                 SiteSheet {
-                    FingerprintResult(record: latest).padding(14)
-                    ForEach(Array(records.dropFirst().prefix(30))) { record in
-                        Hairline()
-                        HStack(spacing: 10) {
-                            Text(record.date.map { $0.formatted(.dateTime.month(.defaultDigits).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) } ?? record.time)
-                                .foregroundStyle(.secondary).frame(width: 92, alignment: .leading)
-                            if let error = record.error {
-                                Text("失败：\(error)").foregroundStyle(Palette.warn).lineLimit(1)
-                            } else {
-                                Text([record.prediction, record.probability.map(SiteText.percent)].compactMap { $0 }.joined(separator: " "))
-                                    .lineLimit(1)
+                    ForEach(Array(records.prefix(allFingerprints ? 30 : 5).enumerated()), id: \.element.id) { index, record in
+                        if index > 0 { Hairline() }
+                        let open = openFingerprint == record.id
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) { openFingerprint = open ? nil : record.id }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                                    .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 10)
+                                Text(record.date.map { $0.formatted(.dateTime.month(.defaultDigits).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) } ?? record.time)
+                                    .foregroundStyle(.secondary).frame(width: 92, alignment: .leading)
+                                if let error = record.error {
+                                    Text("失败：\(error)").foregroundStyle(Palette.warn).lineLimit(1)
+                                } else {
+                                    Text([record.prediction, record.probability.map(SiteText.percent)].compactMap { $0 }.joined(separator: " "))
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                if let match = record.match {
+                                    Text(match ? "一致" : "不一致").fontWeight(.semibold).foregroundStyle(match ? Color.primary : Palette.alarm)
+                                }
                             }
-                            Spacer(minLength: 4)
-                            if let match = record.match {
-                                Text(match ? "一致" : "不一致").fontWeight(.semibold).foregroundStyle(match ? Color.primary : Palette.alarm)
-                            }
+                            .font(.system(size: 11.5)).monospacedDigit()
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .contentShape(Rectangle())
                         }
-                        .font(.system(size: 11.5)).monospacedDigit()
-                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .buttonStyle(.plain)
+                        if open {
+                            FingerprintResult(record: record).padding(.horizontal, 14).padding(.bottom, 14).padding(.top, 4)
+                        }
+                    }
+                    if records.count > 5 {
+                        Hairline()
+                        more(allFingerprints ? "收起" : "显示全部 \(min(records.count, 30)) 条") { allFingerprints.toggle() }
                     }
                 }
             } else {
                 quiet(account.gone ? "没有指纹记录" : !account.checkable ? "指纹检测只支持 OpenAI 账号" : checks.hasFingerprintEnv ? "还没有检测过" : "还没有安装指纹检测环境")
             }
         }
+    }
+
+    /// The last row of a list cut short: show the rest, or fold it again.
+    private func more(_ title: String, _ action: @escaping () -> Void) -> some View {
+        HStack {
+            SiteLink(title: title, action: action)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
     }
 
     private func quiet(_ text: String) -> some View {

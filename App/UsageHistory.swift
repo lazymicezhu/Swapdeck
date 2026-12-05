@@ -1,9 +1,10 @@
 import Foundation
+import Observation
 
 /// Every server account's quota windows and spend after each refresh, one JSON line per account and reading, in
 /// QieHao/server-usage-history.jsonl — sub2api keeps only the latest percent, so how much a window holds can only
 /// be worked out from a history kept here. A reading the same as that account's last one is not written again.
-@MainActor
+@Observable @MainActor
 final class UsageHistory {
     static let shared = UsageHistory()
     static let fileName = "server-usage-history.jsonl"
@@ -14,6 +15,17 @@ final class UsageHistory {
         var requests: Int
         var tokens: Int
         var cost: Double
+
+        /// The same reading: sub2api works the reset out afresh each time, so it moves by a second or two.
+        static func alike(_ a: Window?, _ b: Window?) -> Bool {
+            guard let a, let b else { return a == nil && b == nil }
+            let resetAlike = switch (a.reset, b.reset) {
+            case let (x?, y?): abs(x.timeIntervalSince(y)) < 60
+            case (nil, nil): true
+            default: false
+            }
+            return resetAlike && a.pct == b.pct && a.requests == b.requests && a.tokens == b.tokens && a.cost == b.cost
+        }
     }
 
     struct Record: Codable {
@@ -30,33 +42,50 @@ final class UsageHistory {
 
         /// Everything but the time, to tell a new reading from a repeat.
         func same(as other: Record) -> Bool {
-            name == other.name && plan == other.plan && status == other.status && fiveHour == other.fiveHour
-                && sevenDay == other.sevenDay && todayRequests == other.todayRequests && todayCost == other.todayCost
+            name == other.name && plan == other.plan && status == other.status && Window.alike(fiveHour, other.fiveHour)
+                && Window.alike(sevenDay, other.sevenDay) && todayRequests == other.todayRequests && todayCost == other.todayCost
         }
     }
 
-    private var last: [Int: Record] = [:]
-    private var loaded = false
+    /// Each account's readings of the last 5 weeks, oldest first, for its page.
+    private(set) var byAccount: [Int: [Record]] = [:]
+    @ObservationIgnored private var last: [Int: Record] = [:]
+    private static let kept: TimeInterval = 35 * 86400
+    /// Only this much of the end of the file is read at launch: more than 5 weeks of readings.
+    private static let tail = 16 << 20
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]; return e
     }()
 
-    private init() {}
+    private init() { load() }
 
     private var url: URL { Disk.url(Self.fileName) }
 
-    /// The last reading of each account already in the file, so a restart does not write them all again.
+    func records(for id: Int) -> [Record] { byAccount[id] ?? [] }
+
+    /// The readings of the last 5 weeks already in the file, and each account's last one, so a restart does not
+    /// write them all again.
     private func load() {
-        loaded = true
-        guard let data = try? Data(contentsOf: url) else { return }
-        for line in data.split(separator: UInt8(ascii: "\n")) {
-            if let record = try? JSONDecoder.iso.decode(Record.self, from: Data(line)) { last[record.id] = record }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        let from = size > UInt64(Self.tail) ? size - UInt64(Self.tail) : 0
+        try? handle.seek(toOffset: from)
+        guard let data = try? handle.readToEnd() else { return }
+        var lines = data.split(separator: UInt8(ascii: "\n"))
+        if from > 0, !lines.isEmpty { lines.removeFirst() }
+        let since = Date().addingTimeInterval(-Self.kept)
+        var all: [Int: [Record]] = [:]
+        for line in lines {
+            guard let record = try? JSONDecoder.iso.decode(Record.self, from: Data(line)) else { continue }
+            last[record.id] = record
+            if record.time > since { all[record.id, default: []].append(record) }
         }
+        byAccount = all
     }
 
     /// Writes the accounts whose windows were read and changed since their last reading.
     func record(_ accounts: [ServerAccount]) {
-        if !loaded { load() }
         let now = Date()
         var lines = Data()
         for account in accounts where account.fiveHour != nil || account.sevenDay != nil {
@@ -68,6 +97,7 @@ final class UsageHistory {
             guard let line = try? Self.encoder.encode(record) else { continue }
             lines.append(line); lines.append(UInt8(ascii: "\n"))
             last[account.id] = record
+            byAccount[account.id, default: []].append(record)
         }
         guard !lines.isEmpty else { return }
         if let handle = try? FileHandle(forWritingTo: url) {
