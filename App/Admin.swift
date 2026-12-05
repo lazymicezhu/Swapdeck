@@ -286,6 +286,7 @@ final class AdminStore {
         }
         accounts = list
         accountsRead = true
+        UsageHistory.shared.record(list)
     }
 
     private func loadOverview() async {
