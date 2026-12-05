@@ -501,11 +501,12 @@ private struct AccountPane: View {
     // MARK: Facts
 
     private func facts(_ server: ServerAccount) -> some View {
-        var rows: [(String, String, Color?)] = []
-        if let end = server.subscriptionExpires { rows.append(("订阅", SiteText.subscription(end, plan: account.plan), account.expiryTint)) }
-        else if let plan = account.plan { rows.append(("订阅", plan, nil)) }
+        // A row is its label and one text, or (the usage rows) three cells that line up from row to row.
+        var rows: [(String, [String], Color?)] = []
+        if let end = server.subscriptionExpires { rows.append(("订阅", [SiteText.subscription(end, plan: account.plan)], account.expiryTint)) }
+        else if let plan = account.plan { rows.append(("订阅", [plan], nil)) }
         if let end = server.expiresAt, end != server.subscriptionExpires {
-            rows.append(("账号到期", SiteText.subscription(end, plan: nil), server.subscriptionExpires == nil ? account.expiryTint : nil))
+            rows.append(("账号到期", [SiteText.subscription(end, plan: nil)], server.subscriptionExpires == nil ? account.expiryTint : nil))
         }
         if let cycle = server.cycle { rows.append(("订阅周期", Self.usage(cycle.requests, cycle.tokens, cycle.cost), nil)) }
         rows.append(("今日", Self.usage(server.todayRequests, server.todayTokens, server.todayCost), nil))
@@ -514,18 +515,28 @@ private struct AccountPane: View {
                 if index > 0 { Hairline() }
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(row.0).font(.system(size: 11.5)).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
-                    Text(row.1).font(.system(size: 12)).monospacedDigit().foregroundStyle(row.2 ?? Color.primary)
-                        .lineLimit(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    if row.1.count == 1 {
+                        Text(row.1[0]).font(.system(size: 12)).monospacedDigit().foregroundStyle(row.2 ?? Color.primary)
+                            .lineLimit(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 0) {
+                            ForEach(Array(row.1.enumerated()), id: \.offset) { column, cell in
+                                Text(cell).frame(width: column < row.1.count - 1 ? 84 : nil, alignment: .leading)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .font(.system(size: 12)).monospacedDigit().lineLimit(1).textSelection(.enabled)
+                    }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9)
             }
         }
     }
 
-    /// 1.1K req  138.8M  $35.54
-    private static func usage(_ requests: Int?, _ tokens: Int?, _ cost: Double?) -> String {
-        [requests.map { compact(Double($0)) + " req" }, tokens.map { compact(Double($0)) },
-         cost.map { "$" + $0.formatted(.number.precision(.fractionLength(2))) }].compactMap { $0 }.joined(separator: "   ").ifEmpty("—")
+    /// [1.1K req, 138.8M, $35.54]: always three cells, so the columns line up; — for what is unknown.
+    private static func usage(_ requests: Int?, _ tokens: Int?, _ cost: Double?) -> [String] {
+        [requests.map { compact(Double($0)) + " req" } ?? "—", tokens.map { compact(Double($0)) } ?? "—",
+         cost.map { "$" + $0.formatted(.number.precision(.fractionLength(2))) } ?? "—"]
     }
 
     /// 276, 28.3K, 138.8M
