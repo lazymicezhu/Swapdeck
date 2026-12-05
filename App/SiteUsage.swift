@@ -132,7 +132,7 @@ private struct EstimateFigure: View {
     }
 
     private var detail: String {
-        guard estimate.value != nil else { return "还没有用到 10% 以上的周期" }
+        guard estimate.value != nil else { return "暂无数据" }
         if estimate.count == 1 { return "按 1 个周期算" }
         return "\(Self.money(estimate.low, 1)) – \(Self.money(estimate.high, 1)) · \(estimate.count) 个周期"
     }

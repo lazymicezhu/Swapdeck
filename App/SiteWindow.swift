@@ -437,13 +437,7 @@ private struct AccountPane: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 9) {
-                        Text(account.label).font(.system(size: 20, weight: .semibold)).lineLimit(1)
-                        if let address = account.address {
-                            Text(address).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
-                        }
-                    }
-                    Text(account.name).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1).textSelection(.enabled)
+                    Text(account.label).font(.system(size: 20, weight: .semibold)).lineLimit(1).textSelection(.enabled)
                     if account.gone {
                         Text(goneTag).font(.system(size: 11)).foregroundStyle(.secondary)
                             .padding(.horizontal, 9).padding(.vertical, 2.5)
@@ -453,11 +447,11 @@ private struct AccountPane: View {
                 }
                 Spacer(minLength: 12)
                 if account.checkable {
-                    LeadButton(title: live.running ? "停止" : "Ciallo 检测", quiet: live.running) {
+                    LeadButton(title: live.running ? "停止" : "Ciallo", quiet: live.running) {
                         live.running ? runner.stop() : runner.begin(account, .ciallo)
                     }
                     .disabled(busy && !live.running).opacity(busy && !live.running ? 0.35 : 1)
-                    LeadButton(title: live.fingerprinting ? "停止" : "指纹检测", quiet: true) {
+                    LeadButton(title: live.fingerprinting ? "停止" : "指纹", quiet: true) {
                         live.fingerprinting ? runner.stop() : runner.begin(account, .fingerprint)
                     }
                     .disabled((busy && !live.fingerprinting) || !checks.hasFingerprintEnv)
@@ -466,13 +460,13 @@ private struct AccountPane: View {
                 }
             }
             if let server = account.server {
+                facts(server).padding(.top, 22)
                 HStack(spacing: 12) {
                     WindowCard(title: "5 小时", window: server.fiveHour)
                     WindowCard(title: "7 天", window: server.sevenDay)
                 }
-                .padding(.top, 22)
+                .padding(.top, 14)
                 UsageOverview(records: history.records(for: server.id)).padding(.top, 26)
-                facts(server).padding(.top, 14)
             }
             if account.checkable || account.gone { CheckLanes(accounts: [account], opens: false, until: account.gone ? account.lastSeen : nil).padding(.top, 26) }
             if let server = account.server {
