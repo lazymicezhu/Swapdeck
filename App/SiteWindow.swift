@@ -507,8 +507,8 @@ private struct AccountPane: View {
         if let end = server.expiresAt, end != server.subscriptionExpires {
             rows.append(("账号到期", SiteText.subscription(end, plan: nil), server.subscriptionExpires == nil ? account.expiryTint : nil))
         }
-        rows.append(("今日", [server.todayCost.map(Fmt.usd), server.todayRequests.map { "\($0.formatted()) 次" },
-                             server.todayTokens.map { TokenFmt.count(Double($0)) + " tokens" }].compactMap { $0 }.joined(separator: " · ").ifEmpty("—"), nil))
+        if let cycle = server.cycle { rows.append(("订阅周期", Self.usage(cycle.requests, cycle.tokens, cycle.cost), nil)) }
+        rows.append(("今日", Self.usage(server.todayRequests, server.todayTokens, server.todayCost), nil))
         return SiteSheet {
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 if index > 0 { Hairline() }
@@ -520,6 +520,20 @@ private struct AccountPane: View {
                 .padding(.horizontal, 14).padding(.vertical, 9)
             }
         }
+    }
+
+    /// 1.1K req  138.8M  $35.54
+    private static func usage(_ requests: Int?, _ tokens: Int?, _ cost: Double?) -> String {
+        [requests.map { compact(Double($0)) + " req" }, tokens.map { compact(Double($0)) },
+         cost.map { "$" + $0.formatted(.number.precision(.fractionLength(2))) }].compactMap { $0 }.joined(separator: "   ").ifEmpty("—")
+    }
+
+    /// 276, 28.3K, 138.8M
+    private static func compact(_ value: Double) -> String {
+        for (limit, unit) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] where value >= limit {
+            return (value / limit).formatted(.number.precision(.fractionLength(1))) + unit
+        }
+        return Int(value).formatted()
     }
 
     // MARK: Ciallo

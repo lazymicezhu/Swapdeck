@@ -13,6 +13,13 @@ struct ServerWindow: Hashable {
     var cost: Double
 }
 
+/// Requests, tokens and cost over some days.
+struct ServerUsage: Hashable, Sendable {
+    var requests: Int
+    var tokens: Int
+    var cost: Double
+}
+
 struct ServerAccount: Identifiable, Hashable {
     var id: Int
     var name: String
@@ -37,6 +44,10 @@ struct ServerAccount: Identifiable, Hashable {
     var todayRequests: Int?
     var todayTokens: Int?
     var todayCost: Double?
+    /// When it was added to sub2api.
+    var createdAt: Date?
+    /// What it served in the current subscription month (from its start, or from when it was added if later).
+    var cycle: ServerUsage?
     var inUse: Int?
     var capacity: Int?
 
@@ -265,9 +276,12 @@ final class AdminStore {
         async let usage = api("admin/accounts/usage/batch", body: ["account_ids": ids])
         async let today = api("admin/accounts/today-stats/batch", body: ["account_ids": ids])
         async let busy = api("admin/ops/concurrency")
+        let read = list
+        async let cycles = loadCycles(read)
         let usageMap = (try? await usage.get())?["usage"] as? [String: Any] ?? [:]
         let todayMap = (try? await today.get())?["stats"] as? [String: Any] ?? [:]
         let busyMap = (try? await busy.get())?["account"] as? [String: Any] ?? [:]
+        let cycleMap = await cycles
         for i in list.indices {
             let key = String(list[i].id)
             if let info = usageMap[key] as? [String: Any] {
@@ -283,6 +297,7 @@ final class AdminStore {
                 list[i].inUse = Sub2API.int(load["current_in_use"])
                 list[i].capacity = Sub2API.int(load["max_capacity"])
             }
+            list[i].cycle = cycleMap[list[i].id]
         }
         accounts = list
         accountsRead = true
@@ -402,7 +417,42 @@ final class AdminStore {
             planType: text(credentials["plan_type"]) ?? text(row["parent_plan_type"]),
             subscriptionExpires: date(credentials["subscription_expires_at"]) ?? date(row["parent_subscription_expires_at"]),
             expiresAt: date(row["expires_at"]), rateLimitReset: date(row["rate_limit_reset_at"]), lastUsed: date(row["last_used_at"]),
-            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int), proxyID: Sub2API.int(row["proxy_id"]))
+            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int), proxyID: Sub2API.int(row["proxy_id"]),
+            createdAt: date(row["created_at"]))
+    }
+
+    /// The day the account's current subscription month began: a month before its end, stepped back further for
+    /// a longer plan, but never before the account was added. Nil when neither is known.
+    static func cycleStart(_ account: ServerAccount, now: Date = Date()) -> Date? {
+        guard var start = account.subscriptionExpires else { return account.createdAt }
+        let calendar = Calendar.current
+        repeat {
+            guard let earlier = calendar.date(byAdding: .month, value: -1, to: start) else { break }
+            start = earlier
+        } while start > now
+        if let added = account.createdAt, added > start { return added }
+        return start
+    }
+
+    /// What each account served since its `cycleStart`, by whole days in this Mac's time zone.
+    private func loadCycles(_ list: [ServerAccount]) async -> [Int: ServerUsage] {
+        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
+        let today = day.string(from: Date()), zone = TimeZone.current.identifier
+        let asks: [(Int, String)] = list.compactMap { account in Self.cycleStart(account).map { (account.id, day.string(from: $0)) } }
+        return await withTaskGroup(of: (Int, ServerUsage?).self) { group in
+            for (id, start) in asks {
+                group.addTask { @MainActor in
+                    let query = [URLQueryItem(name: "account_id", value: String(id)), URLQueryItem(name: "start_date", value: start),
+                                 URLQueryItem(name: "end_date", value: today), URLQueryItem(name: "timezone", value: zone)]
+                    guard case .success(let data) = await self.api("admin/usage/stats", query: query) else { return (id, nil) }
+                    return (id, ServerUsage(requests: Sub2API.int(data["total_requests"]) ?? 0, tokens: Sub2API.int(data["total_tokens"]) ?? 0,
+                                            cost: Sub2API.number(data["total_account_cost"]) ?? Sub2API.number(data["total_cost"]) ?? 0))
+                }
+            }
+            var found: [Int: ServerUsage] = [:]
+            for await (id, usage) in group { if let usage { found[id] = usage } }
+            return found
+        }
     }
 
     private static func window(_ value: Any?) -> ServerWindow? {
