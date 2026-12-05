@@ -318,7 +318,7 @@ private struct LaneTrack: View {
                 // Bands: from a judged check to the next one, as long as the verdict could still hold.
                 for (index, (record, from)) in dated.enumerated() where record.verdict == .normal || record.verdict == .abnormal {
                     let next = index + 1 < dated.count ? dated[index + 1].1 : nil
-                    let until = next.map { min($0, from.addingTimeInterval(Self.hold)) } ?? min(Date(), from.addingTimeInterval(45 * 60))
+                    let until = next.map { min($0, from.addingTimeInterval(Self.hold)) } ?? min(Date(), from.addingTimeInterval(Self.hold))
                     guard until > start, from < end, until > from else { continue }
                     let x0 = max(4, Self.x(max(from, start), start: start, end: end, width: width))
                     let x1 = min(width - 4, Self.x(until, start: start, end: end, width: width))
