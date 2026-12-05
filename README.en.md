@@ -1,60 +1,102 @@
+<div align="center">
+
+<img src="docs/icon.png" width="128" alt="Swapdeck icon">
+
 # Swapdeck
 
-[中文](README.md) | English
+**Switch Claude and Codex between accounts and relays on your Mac, and see balances, quotas and spend at a glance.**
 
+[![Latest release](https://img.shields.io/github/v/release/lazymicezhu/Swapdeck?filter=v*&style=flat-square&label=release&color=111)](https://github.com/lazymicezhu/Swapdeck/releases/latest) [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-111?style=flat-square&logo=apple&logoColor=white)](#install) [![Downloads](https://img.shields.io/github/downloads/lazymicezhu/Swapdeck/total?style=flat-square&label=downloads&color=111)](https://github.com/lazymicezhu/Swapdeck/releases)
+
+[**Download for macOS**](https://github.com/lazymicezhu/Swapdeck/releases/latest) · [Features](#features) · [Usage](#usage) · [中文](README.md)
+
+</div>
+
+> [!IMPORTANT]
 > **The Lazymice relay is in a small closed test**
 >
-> - You need an invitation code to sign up: add **Lazymicezhu** on WeChat, or email **zxbz1112@gmail.com**.
-> - During the test it is open to Mac users only.
-> - Top-up rate: ¥1 buys $1 of credit, billed at the official rate.
+> - Sign-up needs an invitation code: add **Lazymicezhu** on WeChat, or email **zxbz1112@gmail.com**
+> - Open to Mac users only during the test
+> - Top-up rate **¥1 = $1**, billed at the official rate
 
-A small macOS app for switching the accounts and API relays used by the **Claude** and **Codex** desktop apps, with each one's balance and ChatGPT 5-hour / 7-day quota at a glance. Chat history and projects stay intact across switches.
-
-<table>
-  <tr>
-    <td align="center"><img src="docs/screenshots/claude.png" width="200" alt="Claude relays"><br><sub>Claude: relays and balances</sub></td>
-    <td align="center"><img src="docs/screenshots/codex.png" width="200" alt="Codex accounts"><br><sub>Codex: account quotas</sub></td>
-    <td align="center"><img src="docs/screenshots/agy.png" width="200" alt="Antigravity quota"><br><sub>AGY: Antigravity quota</sub></td>
-    <td align="center"><img src="docs/screenshots/usage.png" width="200" alt="Usage"><br><sub>Usage: daily spend</sub></td>
-  </tr>
-</table>
-
-<sub>The accounts and amounts in the screenshots are demo data. The interface is in Chinese.</sub>
+<p align="center">
+  <img src="docs/screenshots/claude.png" width="24%" alt="Claude relays">
+  <img src="docs/screenshots/codex.png" width="24%" alt="Codex accounts">
+  <img src="docs/screenshots/agy.png" width="24%" alt="Antigravity quota">
+  <img src="docs/screenshots/usage.png" width="24%" alt="Usage">
+  <br>
+  <sub>Claude relays · Codex accounts · Antigravity quota · Daily usage (demo data; the interface is in Chinese)</sub>
+</p>
 
 ## Features
 
-- **Claude**: switch the Claude desktop app between third-party relays; the same relay is written to Claude Code's config.
-- **Codex**: switch between ChatGPT accounts and relays, with 5-hour / 7-day quota and Credits.
-- **AGY**: Antigravity's Gemini and Claude / GPT quota for the signed-in account.
-- **Usage**: daily spend across all relays and accounts, in yuan.
-- **Menu bar**: remaining quota or balance of the current line.
-
-Swapdeck won't switch while a conversation is still running.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Claude relays</h3>
+      Switch the Claude desktop app between third-party relays; Claude Code gets the same relay. Each card shows the balance and 30 days of spend.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Codex accounts</h3>
+      Switch between ChatGPT accounts and relays, with live 5-hour / 7-day quota, reset times and Credits.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3>Antigravity quota</h3>
+      Remaining quota for the signed-in account's Gemini and Claude / GPT model groups.
+    </td>
+    <td valign="top">
+      <h3>Usage</h3>
+      Daily spend across every relay and account, split by model, in yuan.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3>Menu bar</h3>
+      Remaining quota or balance of the current line, without opening the window.
+    </td>
+    <td valign="top">
+      <h3>History stays</h3>
+      Same projects and chats before and after a switch. Swapdeck won't switch mid-conversation.
+    </td>
+  </tr>
+</table>
 
 ## Install
 
-Requires macOS 15 or later.
-
 1. Download `Swapdeck-x.y.z.dmg` from [Releases](https://github.com/lazymicezhu/Swapdeck/releases/latest) and drag 切号 (Swapdeck) into Applications.
-2. If macOS blocks the first launch, click "Open Anyway" in System Settings → Privacy & Security, or run:
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/Swapdeck.app
-   ```
+2. Open it. New versions are offered automatically.
 
-New versions are offered automatically after that.
+Requires macOS 15 or later, on Apple silicon or Intel.
+
+<details>
+<summary>macOS says it can't verify the developer?</summary>
+
+Click "Open Anyway" in System Settings → Privacy & Security, or run:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Swapdeck.app
+```
+
+</details>
 
 ## Usage
 
-1. **Claude**: turn on third-party gateway mode once in the Claude desktop app's settings. Then click "＋ 添加中转" (Add relay) in Swapdeck, enter the Base URL, API key and top-up ratio, and click "切换" (Switch).
-2. **Codex**: click "＋ 添加账号" (Add account). Pick "官方订阅" (Official subscription) and sign in to a ChatGPT account in Codex, or pick "Lazymice 中转" (Lazymice relay) to sign in or sign up.
-3. When Codex uses another third-party relay, keep Swapdeck running. Turning on "登录时打开" (Open at login) in settings helps.
+- **Claude**: turn on third-party gateway mode once in the Claude desktop app's settings. Then click "＋ 添加中转" (Add relay), enter the Base URL, API key and top-up ratio, and click "切换" (Switch).
+- **Codex**: click "＋ 添加账号" (Add account). Pick "官方订阅" (Official subscription) and sign in to ChatGPT in Codex, or pick "Lazymice 中转" (Lazymice relay) to sign in or sign up.
 
-Data is kept in `~/Library/Application Support/QieHao`.
+Data lives in `~/Library/Application Support/QieHao`; keys are readable only by your user.
 
 ## Development
+
+<details>
+<summary>Build and release</summary>
 
 - Release edition (`main` branch), built and installed to `/Applications/Swapdeck.app`: `./build.command` (downloads a pinned [Sparkle](https://sparkle-project.org) into `Vendor/` and checks its hash).
 - Developer edition (`dev` or any branch other than `main`, or pass `--dev`), built and installed to `/Applications/Swapdeck Dev.app` (shown as 切号 Dev, with its own bundle ID and no online updates, so it never overwrites the release edition): `./build.command`.
 - The AGY tab reads Gemini and Claude / GPT 5-hour and 7-day quotas from Antigravity's locally running `language_server`.
 - Installer only: `./dmg.command` (packs the installed release app into a dmg with install instructions).
 - Publish a new version (`main` only): `./release.command 1.2.0 "release notes"`. Needs the Sparkle signing key on this Mac.
+
+</details>
