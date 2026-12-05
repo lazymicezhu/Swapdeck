@@ -86,9 +86,13 @@ final class Prefs {
             }
         }
     }
+    /// Yuan to the US dollar, for adding yuan-billed relays into 用量's dollar totals.
+    var cnyPerUSD: Double { didSet { defaults.set(cnyPerUSD, forKey: "money.cnyPerUSD") } }
+    static let defaultCNYPerUSD = 6.7
 
     private init() {
         onTop = defaults.object(forKey: "window.onTop") as? Bool ?? false
+        cnyPerUSD = (defaults.object(forKey: "money.cnyPerUSD") as? Double).flatMap { $0 > 0 ? $0 : nil } ?? Self.defaultCNYPerUSD
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 }

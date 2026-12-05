@@ -208,19 +208,32 @@ enum RelayBalance {
     }
 }
 
+/// The currency a relay bills in. Money is in US dollars everywhere else (official accounts, 用量's totals);
+/// a relay that bills in yuan shows its own balance in ¥ and is converted at Settings' rate for the totals.
+enum Money: String, Codable, CaseIterable, Identifiable {
+    case usd, cny
+    var id: Self { self }
+    var symbol: String { self == .usd ? "$" : "¥" }
+    var label: String { self == .usd ? "美元" : "人民币" }
+
+    /// Saved before relays had a currency: `ratio` was yuan per unit. Lazymice and 1:1 relays are dollar-billed
+    /// (¥1 buys $1 of credit); a real yuan ratio such as 7 stays in yuan, so the shown amount doesn't change.
+    static func legacy(ratio: Double, lazymice: Bool) -> Money { lazymice || ratio == 1 ? .usd : .cny }
+}
+
 enum Fmt {
-    static func yuan(_ value: Double?, _ digits: Int) -> String {
+    static func money(_ value: Double?, _ digits: Int, _ currency: Money = .usd) -> String {
         guard let value else { return "—" }
-        return "¥" + value.formatted(.number.precision(.fractionLength(digits)).grouping(.automatic))
+        return currency.symbol + value.formatted(.number.precision(.fractionLength(digits)).grouping(.automatic))
     }
     /// Cut to cents, not rounded, so it never shows more than there is.
     static func usd(_ value: Double) -> String {
         "$" + ((value * 100).rounded(.down) / 100).formatted(.number.precision(.fractionLength(2)).grouping(.automatic))
     }
     /// Cut, not rounded, so a balance never shows more than there is.
-    static func yuanDown(_ value: Double?, _ digits: Int) -> String {
+    static func moneyDown(_ value: Double?, _ digits: Int, _ currency: Money = .usd) -> String {
         let scale = pow(10, Double(digits))
-        return yuan(value.map { ($0 * scale).rounded(.down) / scale }, digits)
+        return money(value.map { ($0 * scale).rounded(.down) / scale }, digits, currency)
     }
     static func time(_ date: Date?) -> String {
         guard let date else { return "未更新" }

@@ -7,10 +7,16 @@ struct ClaudeProvider: Codable, Hashable, Identifiable {
     var id = UUID()
     var name = ""
     var baseURL = ""
-    /// Yuan paid for one unit of the relay's credit, to show balances in ¥ (zzq.si 7, corecode 1).
+    /// What one unit of the relay's credit costs, in `money` (zzq.si ¥7, Lazymice $1). The name is from when it was always yuan.
     var cnyPerUnit = 1.0
     /// A subscription kept only for its spend record (no relay to ask for quota windows): 用量 labels it 订阅.
     var subscription: Bool?
+    /// nil when saved before relays had a currency; see `Money.legacy`.
+    var currency: Money?
+
+    var money: Money { currency ?? Money.legacy(ratio: cnyPerUnit, lazymice: root?.host?.lowercased() == Sub2API.site.host?.lowercased()) }
+    /// Credit in US dollars; a yuan-billed relay is converted at `cnyPerUSD`.
+    func usd(_ credit: Double, cnyPerUSD: Double) -> Double { credit * cnyPerUnit / (money == .cny ? cnyPerUSD : 1) }
 
     var keyAccount: String { "claude.key.\(id.uuidString)" }
     /// Optional new-api system access token, for spend per day.

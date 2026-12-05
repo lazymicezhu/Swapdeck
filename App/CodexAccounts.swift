@@ -16,8 +16,10 @@ struct CodexProfile: Codable, Hashable, Identifiable {
     var plan: String?
     /// Relay: what the user typed; Codex gets `root + /v1`.
     var baseURL = ""
-    /// Relay: yuan paid for one unit of its credit, to show balances in ¥.
+    /// Relay: what one unit of its credit costs, in `money`. The name is from when it was always yuan.
     var cnyPerUnit = 1.0
+    /// Relay: nil when saved before relays had a currency; see `Money.legacy`.
+    var currency: Money?
     /// Relay set up by signing in to the Lazymice relay (Sub2API): the account's email and the key's id there.
     var sub2apiEmail: String?
     var sub2apiKeyID: Int?
@@ -33,6 +35,9 @@ struct CodexProfile: Codable, Hashable, Identifiable {
     /// Lazymice (sub2api) speaks Codex's Responses WebSocket, so Codex connects to it straight. Going through the
     /// loopback forwarder breaks behind a system proxy (Clash and the like send 127.0.0.1 to a remote node: empty 502).
     var connectsDirectly: Bool { kind == .relay && (isSub2API || root?.host?.lowercased() == Sub2API.site.host?.lowercased()) }
+    var money: Money { currency ?? Money.legacy(ratio: cnyPerUnit, lazymice: connectsDirectly) }
+    /// Credit in US dollars; a yuan-billed relay is converted at `cnyPerUSD`.
+    func usd(_ credit: Double, cnyPerUSD: Double) -> Double { credit * cnyPerUnit / (money == .cny ? cnyPerUSD : 1) }
 
     var displayName: String {
         let trimmed = name.trimmingCharacters(in: .whitespaces)

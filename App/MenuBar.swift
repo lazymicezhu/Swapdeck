@@ -63,7 +63,7 @@ final class MenuBarController: NSObject {
             if let quota = claude.quotas[provider.id], quota.week != nil || quota.fiveHour != nil {
                 reading = Self.blocks(week: quota.week, five: quota.fiveHour)
             } else if let balance = claude.balances[provider.id] {
-                reading = .money(Fmt.yuanDown(balance.credit * provider.cnyPerUnit, 2))
+                reading = .money(Fmt.moneyDown(balance.credit * provider.cnyPerUnit, 2, provider.money))
             } else {
                 reading = .unknown
             }
@@ -76,7 +76,7 @@ final class MenuBarController: NSObject {
             if profile.kind == .official, let quota = codex.quotas[profile.id], quota.week != nil || quota.fiveHour != nil {
                 reading = Self.blocks(week: quota.week, five: quota.fiveHour)
             } else if profile.kind == .relay, let balance = codex.balances[profile.id] {
-                reading = .money(Fmt.yuanDown(balance.credit * profile.cnyPerUnit, 2))
+                reading = .money(Fmt.moneyDown(balance.credit * profile.cnyPerUnit, 2, profile.money))
             } else {
                 reading = .unknown
             }
@@ -115,7 +115,8 @@ final class MenuBarController: NSObject {
 
     private static func moneyText(_ text: String, ink: NSColor) -> NSAttributedString {
         let size = NSFont.menuBarFont(ofSize: 0).pointSize
-        let amount = text.hasPrefix("¥") ? String(text.dropFirst()) : text
+        // Dollars go bare to save room; only a yuan-billed relay keeps its ¥.
+        let amount = text.hasPrefix("$") ? String(text.dropFirst()) : text
         return NSAttributedString(string: amount, attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium),
             .foregroundColor: ink,

@@ -3,7 +3,8 @@ import SwiftUI
 
 /// 用量: what every line cost over today / 7 / 30 days, which models it went to and how the tokens split.
 /// Double-clicking 30 天 turns it into 全部 (everything on record, weekly bars); a click goes back.
-/// Money is in yuan throughout: relays by their own top-up ratio, Codex accounts' API-price estimate 1:1.
+/// Money is in US dollars throughout: relays by their own ratio (a yuan-billed one at Settings' rate),
+/// Codex accounts and Antigravity at their API-price estimate.
 /// Models and tokens come from the local logs (Claude Code's session records, Codex's rollouts); a model's
 /// amount is its share at list price of what the lines actually charged in that range.
 struct UsagePage: View {
@@ -22,7 +23,7 @@ struct UsagePage: View {
     private let usage = UsageStore.shared
     private static let agyLineID = UUID(uuidString: "A6700000-0000-0000-0000-000000000001")!
 
-    /// One relay or account: its colour, yuan per day for every day on record, and the last 30 of them (oldest first).
+    /// One relay or account: its colour, US dollars per day for every day on record, and the last 30 of them (oldest first).
     struct Line: Identifiable {
         enum Side: Equatable { case claude, codex, agy }
         let id: UUID
@@ -39,17 +40,18 @@ struct UsagePage: View {
     }
 
     private var lines: [Line] {
+        let rate = Prefs.shared.cnyPerUSD
         var out: [(UUID, String, String, Line.Side, [String: Double])] = []
         for provider in claude.providers {
             out.append((provider.id, provider.displayName, provider.subscription == true || claude.quotas[provider.id] != nil ? "订阅" : "中转", .claude,
-                        usage.daily(relay: provider.id, ratio: provider.cnyPerUnit)))
+                        usage.daily(relay: provider.id, ratio: provider.usd(1, cnyPerUSD: rate))))
         }
         for profile in codex.profiles {
             switch profile.kind {
             case .official:
                 out.append((profile.id, profile.displayName, "订阅", .codex, usage.daily(account: profile.accountID)))
             case .relay:
-                out.append((profile.id, profile.displayName, "中转", .codex, usage.daily(relay: profile.id, ratio: profile.cnyPerUnit)))
+                out.append((profile.id, profile.displayName, "中转", .codex, usage.daily(relay: profile.id, ratio: profile.usd(1, cnyPerUSD: rate))))
             }
         }
         if antigravity.status != nil || !usage.agyDaily.isEmpty {
@@ -338,7 +340,7 @@ private struct SpendCard: View {
             Text(picked.map { "\(buckets[$0].label) 花费" } ?? title)
                 .font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text("¥").font(.system(size: 16, weight: .medium)).foregroundStyle(Palette.inkMuted)
+                Text("$").font(.system(size: 16, weight: .medium)).foregroundStyle(Palette.inkMuted)
                 Text(total.formatted(.number.precision(.fractionLength(2)).grouping(.automatic)))
                     .font(.system(size: 30, weight: .semibold)).kerning(-0.6).monospacedDigit()
             }
@@ -360,7 +362,7 @@ private struct SpendCard: View {
                             Text(row.name).lineLimit(1).truncationMode(.middle)
                             Text(row.note).font(.system(size: 10.5)).foregroundStyle(Palette.inkMuted).fixedSize()
                             Spacer(minLength: 4)
-                            Text(Fmt.yuan(row.value, 2)).fontWeight(.semibold).monospacedDigit().fixedSize()
+                            Text(Fmt.money(row.value, 2)).fontWeight(.semibold).monospacedDigit().fixedSize()
                         }
                         .frame(height: 16)
                     }
@@ -463,10 +465,10 @@ private struct SpendCard: View {
     }
 
     private static func short(_ value: Double) -> String {
-        if value >= 1000 { return String(format: "¥%.1fk", value / 1000) }
-        if value >= 10 { return String(format: "¥%.0f", value) }
-        if value >= 0.1 { return String(format: "¥%.1f", value) }
-        return "<¥0.1"
+        if value >= 1000 { return String(format: "$%.1fk", value / 1000) }
+        if value >= 10 { return String(format: "$%.0f", value) }
+        if value >= 0.1 { return String(format: "$%.1f", value) }
+        return "<$0.1"
     }
 
     /// Stacked bars by line, on the capped scale. Labeled: a dashed daily-average line, and a tag over the pointed-at bar.
@@ -520,7 +522,7 @@ private struct SpendCard: View {
                     if let picked {
                         let slot = geo.size.width / CGFloat(count)
                         let height = 60 * min(sums[picked], top) / top
-                        tag("\(buckets[picked].label) \(Fmt.yuan(sums[picked], 2))",
+                        tag("\(buckets[picked].label) \(Fmt.money(sums[picked], 2))",
                             x: slot * (CGFloat(picked) + 0.5), y: max(8, 60 - height - 10), width: geo.size.width)
                     }
                 }
@@ -632,7 +634,7 @@ private struct SpendCard: View {
                         Path { $0.move(to: CGPoint(x: points[picked].x, y: 0)); $0.addLine(to: CGPoint(x: points[picked].x, y: height)) }
                             .stroke(Palette.inkText.opacity(0.3), lineWidth: 1)
                         Circle().fill(Palette.inkText).frame(width: 6, height: 6).position(points[picked])
-                        tag("\(buckets[picked].label) \(Fmt.yuan(sums[picked], 2))",
+                        tag("\(buckets[picked].label) \(Fmt.money(sums[picked], 2))",
                             x: points[picked].x, y: max(8, points[picked].y - 12), width: width)
                     }
                 }
@@ -673,7 +675,7 @@ private struct SpendCard: View {
                     .offset(y: 26)
                     if let picked {
                         let slot = geo.size.width / CGFloat(count)
-                        tag("\(buckets[picked].label) \(Fmt.yuan(sums[picked], 2))", x: slot * (CGFloat(picked) + 0.5), y: 12, width: geo.size.width)
+                        tag("\(buckets[picked].label) \(Fmt.money(sums[picked], 2))", x: slot * (CGFloat(picked) + 0.5), y: 12, width: geo.size.width)
                     } else {
                         HStack(spacing: 3) {
                             Text("少")
@@ -713,9 +715,9 @@ private struct SpendCard: View {
         let codex = shown.filter { $0.0.side == .codex }.reduce(0) { $0 + $1.1 }
         let agy = shown.filter { $0.0.side == .agy }.reduce(0) { $0 + $1.1 }
         let sides = [
-            (lines.contains { $0.side == .claude }, "Claude \(Fmt.yuan(claude, 2))"),
-            (lines.contains { $0.side == .codex }, "Codex \(Fmt.yuan(codex, 2))"),
-            (lines.contains { $0.side == .agy }, "AGY \(Fmt.yuan(agy, 2))"),
+            (lines.contains { $0.side == .claude }, "Claude \(Fmt.money(claude, 2))"),
+            (lines.contains { $0.side == .codex }, "Codex \(Fmt.money(codex, 2))"),
+            (lines.contains { $0.side == .agy }, "AGY \(Fmt.money(agy, 2))"),
         ]
         return sides.filter(\.0).map(\.1).joined(separator: " · ")
     }
@@ -775,7 +777,7 @@ private struct ModelCard: View {
                         HStack(alignment: .firstTextBaseline) {
                             Text(row.0).font(.system(size: 12.5)).lineLimit(1)
                             Spacer(minLength: 6)
-                            Text(Fmt.yuan(row.1, 2)).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                            Text(Fmt.money(row.1, 2)).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                             Text(Self.percent(row.1 / total)).font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
                                 .frame(minWidth: 30, alignment: .trailing)
                         }

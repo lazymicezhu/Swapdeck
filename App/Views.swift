@@ -328,7 +328,7 @@ private struct CardModel: Identifiable {
     let title: String
     let body: Body
     let note: String?         // error or "读取中"
-    /// Last 30 days: yuan for a relay, tokens for a ChatGPT account. Shown on the front card only.
+    /// Last 30 days: spend in its own currency for a relay, API value in dollars for a ChatGPT account. Shown on the front card only.
     var usage: UsageSeries? = nil
     var status: String? = "使用中"
 }
@@ -864,14 +864,14 @@ private struct ClaudeCase: View {
 
     private var cards: [CardModel] {
         switchable.map { provider in
-            let amount = store.balances[provider.id].map { Fmt.yuanDown($0.credit * provider.cnyPerUnit, 2) }
+            let amount = store.balances[provider.id].map { Fmt.moneyDown($0.credit * provider.cnyPerUnit, 2, provider.money) }
             // A seat with 5-hour / weekly limits reads like a ChatGPT account; a pay-as-you-go key shows its balance.
             let body: CardModel.Body = store.quotas[provider.id].map { .quota(plan: $0.plan, five: $0.fiveHour, week: $0.week, credits: nil) }
                 ?? .balance(host: provider.root?.host ?? "地址无效", amount: amount)
             return CardModel(id: provider.id, kind: "中转", title: provider.displayName,
                              body: body,
                              note: amount == nil ? store.errors[provider.id] : nil,
-                             usage: UsageStore.shared.series(relay: provider.id, ratio: provider.cnyPerUnit))
+                             usage: UsageStore.shared.series(relay: provider.id, ratio: provider.cnyPerUnit, unit: provider.money))
         }
     }
 
@@ -947,11 +947,11 @@ private struct CodexCase: View {
                                  note: store.errors[profile.id] ?? (quota == nil ? "读取中" : nil),
                                  usage: UsageStore.shared.series(account: profile.accountID))
             case .relay:
-                let amount = store.balances[profile.id].map { Fmt.yuanDown($0.credit * profile.cnyPerUnit, 2) }
+                let amount = store.balances[profile.id].map { Fmt.moneyDown($0.credit * profile.cnyPerUnit, 2, profile.money) }
                 return CardModel(id: profile.id, kind: profile.connectsDirectly ? "Lazymice" : "中转", title: profile.displayName,
                                  body: .balance(host: profile.root?.host ?? "地址无效", amount: amount),
                                  note: amount == nil ? store.errors[profile.id] : nil,
-                                 usage: UsageStore.shared.series(relay: profile.id, ratio: profile.cnyPerUnit))
+                                 usage: UsageStore.shared.series(relay: profile.id, ratio: profile.cnyPerUnit, unit: profile.money))
             }
         }
     }
@@ -1116,6 +1116,18 @@ private struct SettingsSheet: View {
                     }
                 }
                 Section {
+                    LabeledContent("美元汇率") {
+                        HStack(spacing: 4) {
+                            Text("1 美元 = ¥").foregroundStyle(.secondary)
+                            TextField("", value: Binding(get: { prefs.cnyPerUSD }, set: { if $0 > 0 { prefs.cnyPerUSD = $0 } }),
+                                      format: .number.precision(.fractionLength(0...4)))
+                                .labelsHidden().multilineTextAlignment(.trailing).frame(width: 64)
+                        }
+                    }
+                } footer: {
+                    Text("用量统一按美元计，人民币计费的中转按这个汇率折算。").font(.caption).foregroundStyle(.secondary)
+                }
+                Section {
                     Toggle("窗口始终置顶", isOn: $prefs.onTop)
                     Toggle("登录时打开", isOn: $prefs.launchAtLogin)
                 } footer: {
@@ -1128,7 +1140,7 @@ private struct SettingsSheet: View {
             HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.defaultAction) }
                 .padding(.horizontal, 20).padding(.bottom, 16)
         }
-        .frame(width: 380, height: 300)
+        .frame(width: 380, height: 400)
     }
 }
 
@@ -1143,6 +1155,7 @@ private struct RelayForm: View {
     @Binding var key: String
     @Binding var accessToken: String
     @Binding var ratio: Double
+    @Binding var currency: Money?
     let keySaved: Bool
     let accessSaved: Bool
     let valid: Bool
@@ -1160,16 +1173,30 @@ private struct RelayForm: View {
             field("Key") { SecureField("", text: $key, prompt: hint(keySaved ? "已保存，输入新的以替换" : "粘贴 API Key")) }
             field("访问令牌") { SecureField("", text: $accessToken, prompt: hint(accessSaved ? "已保存，输入新的以替换" : "可选")) }
                 .help("new-api 中转（如 corecode）的系统访问令牌，在网站「个人设置 → 安全设置」生成。填了能显示近 30 天每天的花费；不填就从切号开始记录的那天起，按余额变化估算。")
-            field("充值比例") {
+            field("计费") {
                 HStack(spacing: 6) {
-                    Text("¥").foregroundStyle(Palette.inkMuted)
+                    Text("1 额度 =").foregroundStyle(Palette.inkMuted)
+                    Text((currency ?? .usd).symbol).foregroundStyle(Palette.inkMuted)
                     TextField("", value: $ratio, format: .number.precision(.fractionLength(0...4)))
                         .frame(width: 48)
-                    Text("换 1 额度").foregroundStyle(Palette.inkMuted)
                     Spacer(minLength: 0)
+                    HStack(spacing: 0) {
+                        ForEach(Money.allCases) { money in
+                            let on = (currency ?? .usd) == money
+                            Text(money.label)
+                                .font(.system(size: 11.5, weight: on ? .semibold : .regular))
+                                .foregroundStyle(on ? Palette.inkText : Palette.inkMuted)
+                                .padding(.horizontal, 9).padding(.vertical, 3)
+                                .background(Capsule().fill(Palette.inkText.opacity(on ? 0.16 : 0)))
+                                .contentShape(Capsule())
+                                .onTapGesture { currency = money }
+                        }
+                    }
+                    .padding(2)
+                    .overlay(Capsule().stroke(Palette.inkText.opacity(0.18)))
                 }
             }
-            .help("充多少人民币得到 1 个额度，用来把余额换算成人民币。")
+            .help("这个中转用什么货币计费、1 个额度值多少。Lazymice 和按官方价计费的中转是 1 美元；人民币计费的中转填充多少元得 1 额度，用量里按设置中的汇率折成美元。")
             if !baseURL.isEmpty && !valid {
                 note("地址需要以 https:// 开头。")
             } else if failed {
@@ -1238,12 +1265,14 @@ struct ClaudeProviderEditor: View {
 
     var body: some View {
         RelayForm(kind: "Claude 中转", title: isNew ? "添加" : "编辑",
-                  name: $provider.name, baseURL: $provider.baseURL, key: $key, accessToken: $accessToken, ratio: $provider.cnyPerUnit,
+                  name: $provider.name, baseURL: $provider.baseURL, key: $key, accessToken: $accessToken, ratio: $provider.cnyPerUnit, currency: $provider.currency,
                   keySaved: keySaved, accessSaved: !isNew && Secrets.get(provider.accessAccount) != nil, valid: provider.root != nil,
                   canSave: provider.root != nil && provider.cnyPerUnit > 0 && (keySaved || !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
                   failed: failed) {
             if store.save(provider, key: key, accessToken: accessToken) { dismiss() } else { failed = true }
         }
+        // Pin the currency so typing a new ratio doesn't flip it.
+        .onAppear { if provider.currency == nil { provider.currency = provider.money } }
     }
 }
 
@@ -1260,12 +1289,13 @@ struct CodexRelayEditor: View {
 
     var body: some View {
         RelayForm(kind: "Codex 中转", title: isNew ? "添加" : "编辑",
-                  name: $profile.name, baseURL: $profile.baseURL, key: $key, accessToken: $accessToken, ratio: $profile.cnyPerUnit,
+                  name: $profile.name, baseURL: $profile.baseURL, key: $key, accessToken: $accessToken, ratio: $profile.cnyPerUnit, currency: $profile.currency,
                   keySaved: keySaved, accessSaved: !isNew && Secrets.get(profile.accessAccount) != nil, valid: profile.root != nil,
                   canSave: profile.root != nil && profile.cnyPerUnit > 0 && (keySaved || !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
                   failed: failed) {
             if store.saveRelay(profile, key: key, accessToken: accessToken) { dismiss() } else { failed = true }
         }
+        .onAppear { if profile.currency == nil { profile.currency = profile.money } }
     }
 }
 

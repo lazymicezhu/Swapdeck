@@ -2,19 +2,18 @@ import Foundation
 import Observation
 import SQLite3
 
-/// Daily amounts for the last 30 days: spend in yuan for relays, OpenAI API value in US dollars for ChatGPT accounts.
+/// Daily amounts for the last 30 days: spend in the relay's own currency, OpenAI API value in US dollars for ChatGPT accounts.
 struct UsageSeries: Equatable {
-    enum Unit: Equatable { case yuan, usd }
     /// Oldest first; the last value is today.
     var days: [Double]
-    var unit: Unit
+    var unit: Money
 
     var today: Double { days.last ?? 0 }
     var week: Double { days.suffix(7).reduce(0, +) }
     var month: Double { days.reduce(0, +) }
 
     /// From day keys (yyyy-MM-dd, local) to amounts; nil when there is nothing at all.
-    init?(_ byDay: [String: Double], unit: Unit, scale: Double = 1, now: Date = Date()) {
+    init?(_ byDay: [String: Double], unit: Money, scale: Double = 1, now: Date = Date()) {
         guard !byDay.isEmpty else { return nil }
         let calendar = Calendar.current
         let start = calendar.startOfDay(for: now)
@@ -27,7 +26,7 @@ struct UsageSeries: Equatable {
 
     func text(_ value: Double) -> String {
         switch unit {
-        case .yuan: return Fmt.yuan(value, 2)
+        case .cny: return Fmt.money(value, 2, .cny)
         case .usd:
             let digits = value >= 100 ? 0 : 2
             return "$" + value.formatted(.number.precision(.fractionLength(digits)).grouping(.automatic))
@@ -904,7 +903,7 @@ enum AntigravityTokenUsage {
 final class UsageStore {
     static let shared = UsageStore()
 
-    /// Relay credit per day (multiply by the relay's ratio for yuan) or account tokens per day, by profile id.
+    /// Relay credit per day (multiply by the relay's ratio for its currency) or account tokens per day, by profile id.
     private(set) var byDay: [UUID: [String: Double]] = [:]
     private var userIDs: [UUID: Int] = [:]
     private struct BalanceTrail: Codable { var last: Double; var days: [String: Double] }
@@ -936,11 +935,11 @@ final class UsageStore {
         return String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!)
     }
 
-    func series(relay id: UUID, ratio: Double) -> UsageSeries? {
-        UsageSeries(byDay[id] ?? trails[id]?.days ?? [:], unit: .yuan, scale: ratio)
+    func series(relay id: UUID, ratio: Double, unit: Money) -> UsageSeries? {
+        UsageSeries(byDay[id] ?? trails[id]?.days ?? [:], unit: unit, scale: ratio)
     }
 
-    /// Every day on record, in yuan (用量's 全部).
+    /// Every day on record, credit × `ratio` (用量's 全部 passes a ratio in US dollars).
     func daily(relay id: UUID, ratio: Double) -> [String: Double] {
         (byDay[id] ?? trails[id]?.days ?? [:]).mapValues { $0 * ratio }
     }
