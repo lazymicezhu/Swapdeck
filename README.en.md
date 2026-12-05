@@ -17,6 +17,7 @@
 >
 > - Sign-up needs an invitation code: add **Lazymicezhu** on WeChat, or email **zxbz1112@gmail.com**
 > - Open to Mac users only during the test
+> - **$30** of free credit during the test
 > - Top-up rate **¥1 = $1**, billed at the official rate
 
 <p align="center">
