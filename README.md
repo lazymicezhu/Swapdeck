@@ -16,9 +16,8 @@
 > **Lazymice 中转正在小范围测试**
 >
 > - 注册需要邀请码：加微信 **Lazymicezhu**，或发邮件到 **zxbz1112@gmail.com** 索取
-> - 测试期间只开放给 Mac 用户
-> - 测试期间赠送 **$30** 额度
-> - 充值比例 **¥1 = $1**，按官方倍率计费
+> - 测试期间只开放给 Mac 用户，赠送 **$30** 额度
+> - 充值比例 **¥1 = $1**，按官方倍率计费，保证不降智
 
 <p align="center">
   <img src="docs/screenshots/claude.png" width="24%" alt="Claude 中转">

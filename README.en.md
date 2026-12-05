@@ -16,9 +16,8 @@
 > **The Lazymice relay is in a small closed test**
 >
 > - Sign-up needs an invitation code: add **Lazymicezhu** on WeChat, or email **zxbz1112@gmail.com**
-> - Open to Mac users only during the test
-> - **$30** of free credit during the test
-> - Top-up rate **¥1 = $1**, billed at the official rate
+> - Open to Mac users only during the test, with **$30** of free credit
+> - Top-up rate **¥1 = $1**, billed at the official rate, with no model downgrading
 
 <p align="center">
   <img src="docs/screenshots/claude.png" width="24%" alt="Claude relays">
