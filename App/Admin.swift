@@ -329,8 +329,8 @@ final class AdminStore {
         }
     }
 
-    /// Every user on the server, each with what they used in the chosen days (0 when nothing). Users deleted on
-    /// the server are left out, their usage too. A read that ends after the days were switched is dropped.
+    /// The server's users who used anything in the chosen days, with what they used. Users with nothing, and users
+    /// deleted on the server (their usage too), are left out. A read that ends after the days were switched is dropped.
     func loadUsers() async {
         guard signedIn else { return }
         let days = rankDays
@@ -358,6 +358,7 @@ final class AdminStore {
                     }
                     return user
                 }
+                .filter { $0.requests > 0 || $0.cost > 0 }
                 .sorted { ($0.cost, $0.requests, $1.display) > ($1.cost, $1.requests, $0.display) }
                 rankingCost = ranking.reduce(0) { $0 + $1.cost }
                 rankingRequests = ranking.reduce(0) { $0 + $1.requests }

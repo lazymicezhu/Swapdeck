@@ -226,7 +226,7 @@ private struct OverviewPane: View {
             }
             SiteSheet {
                 if admin.ranking.isEmpty {
-                    Text(admin.usersNote == nil ? "还没有用户" : "读不到用户").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Text(admin.usersNote == nil ? "这段时间没人用过" : "读不到用户").font(.system(size: 11.5)).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 11)
                 } else {
                     let top = admin.ranking.first?.cost ?? 0
