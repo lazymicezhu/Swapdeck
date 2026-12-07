@@ -77,12 +77,14 @@ struct UsageCycle: Identifiable {
     func holds(_ other: UsageCycle) -> Bool { other.start >= start.addingTimeInterval(-60) && other.start < end }
 
     /// The windows in the readings, oldest first. sub2api works each reset out afresh, so it moves by a second or
-    /// two between readings; a reset more than ten minutes from the one before starts a new window.
+    /// two between readings; a reset more than ten minutes from the one before starts a new window. For a few minutes
+    /// after a window ends sub2api still gives its reset, but with the percent back at 0 and the cost running down,
+    /// so a reading taken once its window is over is not kept.
     static func cycles(_ records: [UsageHistory.Record], _ window: KeyPath<UsageHistory.Record, UsageHistory.Window?>, now: Date) -> [UsageCycle] {
         let length: TimeInterval = window == \UsageHistory.Record.fiveHour ? 5 * 3600 : 7 * 86400
         var out: [UsageCycle] = []
         for record in records {
-            guard let w = record[keyPath: window], let reset = w.reset else { continue }
+            guard let w = record[keyPath: window], let reset = w.reset, record.time < reset else { continue }
             let reading = Reading(time: record.time, pct: w.pct, cost: w.cost)
             if let last = out.last, abs(last.end.timeIntervalSince(reset)) < 600 {
                 out[out.count - 1].readings.append(reading)
