@@ -2,8 +2,9 @@
 """CLI 降智检测：和站点一样分 Ciallo（一句）和 lmfpd 指纹（3 道题）两种，各测各的，但不直接发 API，
 而是交给真正的命令行工具去答——Claude 线路用 `claude -p`，Codex 线路用 `codex exec`。
 
-一次只测一条线路，题目依次发送，一道答完再发下一道。线路由切号从 stdin 传入（一个 JSON 对象，含密钥），
-密钥只放进临时目录和子进程环境变量，不写进记录：
+一次只测一条线路，题目依次发送，一道答完再发下一道。线路由切号从 stdin 传入（一个 JSON 对象）。
+只测在用的线路：Claude 的密钥只放进临时目录和子进程环境变量，不写进记录；Codex 直接用本机的 ~/.codex
+（登录、中转、个性、AGENTS.md 都和桌面版一样），只指定模型和推理强度——空配置下 Ciallo 常回 👋 而不是颜文字。
   .venv/bin/python cli_fingerprint.py --events < target.json
 
 Ciallo 结果追加到 cli_ciallo.jsonl，指纹结果追加到 cli_fingerprint.jsonl。
@@ -99,37 +100,18 @@ def toml_string(value):
 
 
 def codex_prepare(target, home):
-    cfg = target["codex"]
+    """用本机的 ~/.codex（不设 CODEX_HOME），和桌面版同一份登录和配置；token 刷新也直接写回那里。"""
     env = dict(os.environ)
     for key in list(env):
         if key.startswith(("OPENAI_", "CODEX_")):
             env.pop(key)
-    env["CODEX_HOME"] = str(home)
-    lines = [f"model = {toml_string(cfg['model'])}", f"model_reasoning_effort = {toml_string(cfg.get('effort') or 'medium')}"]
-    if cfg.get("auth"):
-        # 官方账号：用它自己的登录。刷新过的 token 由切号写回，不然原来那份会失效。
-        (home / "auth.json").write_text(cfg["auth"], encoding="utf-8")
-        os.chmod(home / "auth.json", 0o600)
-    else:
-        # 中转：自定义 provider，只走 HTTP，不先试 WebSocket（中转常常接了又断，会白白重试五次）
-        env["SWAPDECK_FP_KEY"] = cfg["api_key"]
-        lines += [
-            'model_provider = "swapdeck_fp"',
-            "",
-            "[model_providers.swapdeck_fp]",
-            'name = "swapdeck_fp"',
-            f"base_url = {toml_string(cfg['base_url'])}",
-            'env_key = "SWAPDECK_FP_KEY"',
-            'wire_api = "responses"',
-            "supports_websockets = false",
-        ]
-    (home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return env
 
 
 def codex_ask(target, prompt, env, work):
     cfg = target["codex"]
-    cmd = [cfg["bin"], "exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-C", str(work), prompt]
+    cmd = [cfg["bin"], "exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-C", str(work),
+           "-m", cfg["model"], "-c", f"model_reasoning_effort={toml_string(cfg.get('effort') or 'medium')}", prompt]
     r = subprocess.run(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        timeout=QUESTION_TIMEOUT)
     text, error, commands, model = "", None, 0, None
@@ -268,7 +250,6 @@ def run(target):
     requested = target[cli]["model"]
     home = Path(tempfile.mkdtemp(prefix="swapdeck-fp-home-"))
     work = Path(tempfile.mkdtemp(prefix="swapdeck-fp-work-"))
-    original_auth = (target.get("codex") or {}).get("auth")
     try:
         if cli == "claude":
             env, ask = claude_prepare(target, home), claude_ask
@@ -278,13 +259,6 @@ def run(target):
             run_ciallo(target, requested, ask, env, work)
         else:
             run_fingerprint(target, requested, ask, env, work)
-        if original_auth:
-            try:
-                now = (home / "auth.json").read_text(encoding="utf-8")
-                if json.loads(now) != json.loads(original_auth):
-                    emit({"type": "auth", "auth": now})  # Codex 刷新了登录，切号要存回去
-            except (OSError, ValueError):
-                pass
     finally:
         shutil.rmtree(home, ignore_errors=True)
         shutil.rmtree(work, ignore_errors=True)

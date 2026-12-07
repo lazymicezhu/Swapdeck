@@ -2,8 +2,9 @@ import SwiftUI
 import AppKit
 import Observation
 
-/// 用量's 降智检测 (Dev edition): 站点's Ciallo and fingerprint checks of every Claude relay and Codex account,
-/// asked through the real command-line tools (`claude -p`, `codex exec`) by cli_fingerprint.py. Two checks apart, as
+/// 用量's 降智检测 (Dev edition): 站点's Ciallo and fingerprint checks of the Claude relay and the Codex account in use,
+/// asked through the real command-line tools (`claude -p`, `codex exec`) by cli_fingerprint.py. Codex runs with this
+/// Mac's own setup (~/.codex), as the desktop app does: a bare one answers Ciallo differently. Two checks apart, as
 /// on 站点: Ciallo (one line) and the fingerprint (three questions, one after another). One check at a time. Opened by double-clicking 用量 in the dock, beside the page, like 站点's 详情.
 @Observable @MainActor
 final class UsageDetail {
@@ -60,9 +61,11 @@ final class CLICheckStore {
     var running: Bool { current != nil }
     var done: Int { batch - queue.count - (current == nil ? 0 : 1) }
 
+    /// Only the ones in use: the Claude relay the apps point at, and the Codex account signed in now.
     var lines: [CLILine] {
-        ClaudeStore.shared.providers.filter { $0.subscription != true }.map { CLILine(id: $0.id, name: $0.displayName, tool: .claude) }
-            + CodexStore.shared.profiles.map { CLILine(id: $0.id, name: $0.displayName, tool: .codex) }
+        let claude = ClaudeStore.shared.activeID.flatMap { id in ClaudeStore.shared.providers.first { $0.id == id && $0.subscription != true } }
+        return (claude.map { [CLILine(id: $0.id, name: $0.displayName, tool: .claude)] } ?? [])
+            + (CodexStore.shared.active.map { [CLILine(id: $0.id, name: $0.displayName, tool: .codex)] } ?? [])
     }
 
     func records(for line: CLILine) -> [FingerprintRecord] { records.filter { $0.account == line.key } }
@@ -163,26 +166,14 @@ final class CLICheckStore {
             target["cli"] = "claude"
             target["claude"] = ["bin": bin, "base_url": root.absoluteString, "token": token, "model": Self.claudeModel]
         case .codex:
-            guard let profile = CodexStore.shared.profiles.first(where: { $0.id == line.id }) else { return .failure(Failure(text: "账号不在了")) }
+            guard CodexStore.shared.activeID == line.id else { return .failure(Failure(text: "这个账号已经不在用了")) }
             guard let bin = Self.find(["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
                                        "/Applications/Codex.app/Contents/Resources/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]) else {
                 return .failure(Failure(text: "没找到 codex 命令行"))
             }
-            var codex: [String: Any] = ["bin": bin, "model": Self.codexModel, "effort": "medium"]
-            switch profile.kind {
-            case .official:
-                // The one in use may have been refreshed by Codex since 切号 last kept it.
-                let auth = CodexStore.shared.activeID == profile.id ? CodexFiles.authData().map { String(decoding: $0, as: UTF8.self) } : nil
-                guard let auth = auth ?? Secrets.get(profile.secretAccount), !auth.isEmpty else { return .failure(Failure(text: "没有这个账号的登录")) }
-                codex["auth"] = auth
-            case .relay:
-                guard let base = profile.codexBaseURL else { return .failure(Failure(text: "线路地址不对")) }
-                guard let key = Secrets.get(profile.secretAccount), !key.isEmpty else { return .failure(Failure(text: "没有这条线路的 Key")) }
-                codex["base_url"] = base
-                codex["api_key"] = key
-            }
+            // Its login, relay and the rest come from ~/.codex as they stand; only the model and effort are fixed.
             target["cli"] = "codex"
-            target["codex"] = codex
+            target["codex"] = ["bin": bin, "model": Self.codexModel, "effort": "medium"]
         }
         return .success(target)
     }
@@ -241,8 +232,6 @@ final class CLICheckStore {
                 cialloRecords.append(record)
                 live[id]?.error = record.error
             }
-        case "auth":
-            if let auth = event["auth"] as? String { keepAuth(auth, for: id) }
         case "sample":
             guard let round = event["round"] as? Int, live[id]?.rounds.indices.contains(round) == true else { return }
             var value = live[id]!.rounds[round]
@@ -261,13 +250,6 @@ final class CLICheckStore {
             }
         default: break
         }
-    }
-
-    /// Codex refreshed an official login while answering: the old one stops working, so the new one is kept.
-    private func keepAuth(_ auth: String, for id: UUID) {
-        guard let profile = CodexStore.shared.profiles.first(where: { $0.id == id }), profile.kind == .official else { return }
-        try? Secrets.set(auth, for: profile.secretAccount)
-        if CodexStore.shared.activeID == id { try? CodexFiles.writeAuth(Data(auth.utf8)) }
     }
 }
 
@@ -315,7 +297,7 @@ private struct UsageCheckPane: View {
                 } else {
                     HStack(spacing: 14) {
                         SiteLink(title: "全部检测", enabled: !lines.isEmpty) { store.checkAll(.ciallo) }
-                            .help("对每条线路做一次 Ciallo 检测")
+                            .help("对在用的线路做一次 Ciallo 检测")
                         SiteLink(title: "全部指纹检测", enabled: !lines.isEmpty && store.hasFingerprintEnv) { store.checkAll(.fingerprint) }
                     }
                 }
