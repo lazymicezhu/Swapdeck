@@ -47,9 +47,20 @@ final class UsageHistory {
         }
     }
 
+    /// What the server's recorder (server/recorder) answers: its readings since the cursor, and how it is doing.
+    struct RemoteReply: Decodable {
+        var records: [Record]
+        var polledAt: Date?
+        var failures: Int
+        var error: String?
+    }
+
     /// Each account's readings of the last 5 weeks, oldest first, for its page.
     private(set) var byAccount: [Int: [Record]] = [:]
     @ObservationIgnored private var last: [Int: Record] = [:]
+    /// The server's recorder read the accounts in the last 3 minutes: the readings are its to write, not this Mac's.
+    @ObservationIgnored var remoteFresh = false
+    private static let cursorKey = "usageHistory.remoteCursor"
     private static let kept: TimeInterval = 35 * 86400
     /// Only this much of the end of the file is read at launch: more than 5 weeks of readings.
     private static let tail = 16 << 20
@@ -84,8 +95,10 @@ final class UsageHistory {
         byAccount = all
     }
 
-    /// Writes the accounts whose windows were read and changed since their last reading.
+    /// Writes the accounts whose windows were read and changed since their last reading — unless the server's
+    /// recorder is writing them.
     func record(_ accounts: [ServerAccount]) {
+        guard !remoteFresh else { return }
         let now = Date()
         var lines = Data()
         for account in accounts where account.fiveHour != nil || account.sevenDay != nil {
@@ -99,6 +112,38 @@ final class UsageHistory {
             last[account.id] = record
             byAccount[account.id, default: []].append(record)
         }
+        append(lines)
+    }
+
+    /// Where the recorder's readings were last read up to. The first time, the end of this Mac's own: the
+    /// recorder started out from a copy of this file, so only what came after it is new.
+    var remoteCursor: Date {
+        UserDefaults.standard.object(forKey: Self.cursorKey) as? Date
+            ?? last.values.map(\.time).max() ?? Date().addingTimeInterval(-Self.kept)
+    }
+
+    /// The recorder's readings into the file and the pages, the cursor moved on to the newest.
+    func merge(_ reply: RemoteReply) {
+        remoteFresh = reply.polledAt.map { Date().timeIntervalSince($0) < 180 } ?? false
+        guard let newest = reply.records.map(\.time).max() else { return }
+        let since = Date().addingTimeInterval(-Self.kept)
+        var lines = Data()
+        var added: [Int: [Record]] = [:]
+        for record in reply.records.sorted(by: { $0.time < $1.time }) {
+            guard let line = try? Self.encoder.encode(record) else { continue }
+            lines.append(line); lines.append(UInt8(ascii: "\n"))
+            if (last[record.id]?.time ?? .distantPast) <= record.time { last[record.id] = record }
+            if record.time > since { added[record.id, default: []].append(record) }
+        }
+        for (id, records) in added {
+            // Readings this Mac took while the recorder was out of reach may lie in between: kept in time order.
+            byAccount[id] = ((byAccount[id] ?? []) + records).sorted { $0.time < $1.time }
+        }
+        append(lines)
+        UserDefaults.standard.set(newest, forKey: Self.cursorKey)
+    }
+
+    private func append(_ lines: Data) {
         guard !lines.isEmpty else { return }
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }

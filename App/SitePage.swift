@@ -127,17 +127,19 @@ struct SitePage: View {
 
 // MARK: Running checks
 
-/// The checks started from either window: one account's, or 全部检测's batch.
+/// The checks started from either window: one account's, or 全部检测's batch. They run on the server, which
+/// opens a key first for an account without one.
 @Observable @MainActor
 final class SiteRunner {
     static let shared = SiteRunner()
-    /// The accounts of the 全部检测 in progress, and those of them still waiting for their key.
+    /// The accounts of the 全部检测 in progress.
     private(set) var batch: Set<String> = []
-    private(set) var waiting: Set<String> = []
     /// Stopped by hand: the rows that end because of it do not open.
     private(set) var quiet = false
-    @ObservationIgnored private var task: Task<Void, Never>?
     private var checks: CheckStore { .shared }
+
+    /// Those of a check under way still waiting for their key.
+    var waiting: Set<String> { checks.waiting }
 
     func running(_ name: String) -> Bool {
         checks.live[name].map { $0.running || $0.fingerprinting } ?? false
@@ -147,33 +149,21 @@ final class SiteRunner {
 
     func begin(_ account: SiteAccount, _ kind: CheckKind) {
         quiet = false
-        if account.key != nil { checks.run(kind, names: [account.name]) }
-        else if let server = account.server { Task { await checks.check(server, kind: kind) } }
+        Task { await checks.start(kind, [account]) }
     }
 
-    /// Those with a key here go out together; the others get theirs opened on the server one after another.
+    /// Every account that can be checked, in one go.
     func checkAll(_ all: [SiteAccount], _ kind: CheckKind) {
         let targets = all.filter(\.checkable)
         guard !targets.isEmpty else { return }
-        let rest = targets.filter { $0.key == nil }.compactMap(\.server)
         quiet = false
         batch = Set(targets.map(\.name))
-        waiting = Set(rest.map(\.name))
-        checks.run(kind, names: targets.filter { $0.key != nil }.map(\.name))
-        task?.cancel()
-        task = Task {
-            for server in rest {
-                if Task.isCancelled { break }
-                await checks.check(server, kind: kind)
-                waiting.remove(server.name)
-            }
-        }
+        Task { await checks.start(kind, targets) }
     }
 
     func stop() {
         quiet = true
-        task?.cancel()
-        batch = []; waiting = []
+        batch = []
         checks.stop()
     }
 }
@@ -290,7 +280,14 @@ struct SiteAccountMenu: View {
         if account.key != nil {
             Button("移除本地 Key", role: .destructive) { Task { await checks.removeKey(account.name) } }
         }
-        if account.server != nil, AdminStore.shared.signedIn {
+        if let server = account.server, AdminStore.shared.signedIn {
+            Divider()
+            Button(server.schedulable ? "暂停调度" : "恢复调度") {
+                Task {
+                    if let error = await AdminStore.shared.setSchedulable(server, !server.schedulable) { AdminStore.shared.message = error }
+                }
+            }
+            .help(server.schedulable ? "暂停后不再给这个账号分配新请求，额度和记录不变" : "重新给这个账号分配请求")
             Button("从服务器删除…", role: .destructive) { confirmDelete() }
         }
     }
@@ -498,20 +495,14 @@ struct SiteAccount: Identifiable {
         guard RemovedAccounts.known else { return [] }
         let checks = CheckStore.shared, store = RemovedAccounts.shared
         let keys = Dictionary(checks.keys.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-        var labels: [String: String] = [:]
-        for record in checks.history { labels[record.account] = record.label }
-        for print in checks.fingerprints { if let label = print.label, labels[print.account] == nil { labels[print.account] = label } }
         return RemovedAccounts.names.map { name in
-            SiteAccount(name: name, server: nil, key: keys[name], removed: .some(store.since(name)), recorded: labels[name])
+            SiteAccount(name: name, server: nil, key: keys[name], removed: .some(store.since(name)), recorded: checks.recordedLabels[name])
         }
         .sorted { ($0.removed??.timeIntervalSince1970 ?? 0, $0.lastSeen?.timeIntervalSince1970 ?? 0, $1.name) > ($1.removed??.timeIntervalSince1970 ?? 0, $1.lastSeen?.timeIntervalSince1970 ?? 0, $0.name) }
     }
 
     /// The newest check or fingerprint kept for it.
-    @MainActor var lastSeen: Date? {
-        let checks = CheckStore.shared
-        return (checks.records(for: name).compactMap(\.date) + checks.fingerprints.filter { $0.account == name }.compactMap(\.date)).max()
-    }
+    @MainActor var lastSeen: Date? { CheckStore.shared.lastSeen[name] }
 
     var checkable: Bool { !gone && (key != nil || server?.platform == "openai") }
     var label: String { server?.label ?? key?.label ?? recorded ?? name }

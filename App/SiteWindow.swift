@@ -114,6 +114,7 @@ private struct OverviewPane: View {
             if admin.signedIn {
                 figures.padding(.top, 24)
                 server.padding(.top, 26)
+                PoolPanel().padding(.top, 24)
             }
             if !all.isEmpty {
                 accounts.padding(.top, 24)

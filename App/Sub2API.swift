@@ -161,6 +161,57 @@ enum Sub2API {
         return .success(object ?? [:])
     }
 
+    /// The Swapdeck recorder beside the relay (server/recorder), under /swapdeck/ on the same site: it signs a
+    /// caller in by the admin's own sub2api token. Nil when it cannot be reached or does not answer 200.
+    static func recorder(_ path: String, query: [URLQueryItem]? = nil, token: String) async -> Data? {
+        var components = URLComponents(url: site.appendingPathComponent("swapdeck/" + path), resolvingAgainstBaseURL: false)!
+        components.queryItems = query
+        var request = URLRequest(url: components.url!)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+
+    /// The Swapdeck check service (server/checks), under /swapdeck/checks/: same sign-in as the recorder. A
+    /// failure carries the status and the service's own `error` text.
+    static func checks(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil,
+                       token: String) async -> Result<Data, Failure> {
+        var request = checksRequest(path, query: query, token: token)
+        if let method { request.httpMethod = method }
+        if let body {
+            request.httpMethod = method ?? "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        let data: Data, response: URLResponse
+        do { (data, response) = try await session.data(for: request) } catch {
+            return .failure(Failure(message: (error as? URLError)?.code == .timedOut ? "检测服务请求超时" : "连不上服务器上的检测服务"))
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let text = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            return .failure(Failure(status: status, message: text ?? (status == 401 ? "登录已失效" : "检测服务出错（HTTP \(status)）")))
+        }
+        return .success(data)
+    }
+
+    /// One check's events as the service sends them, one JSON object per line, from the `from`th on.
+    static func checkEvents(job: String, from: Int, token: String) async throws -> (lines: AsyncLineSequence<URLSession.AsyncBytes>, status: Int) {
+        let request = checksRequest("events", query: [URLQueryItem(name: "job", value: job), URLQueryItem(name: "from", value: String(from))], token: token)
+        let (bytes, response) = try await session.bytes(for: request)
+        return (bytes.lines, (response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    private static func checksRequest(_ path: String, query: [URLQueryItem]?, token: String) -> URLRequest {
+        var components = URLComponents(url: site.appendingPathComponent("swapdeck/checks/" + path), resolvingAgainstBaseURL: false)!
+        components.queryItems = query
+        var request = URLRequest(url: components.url!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
     /// sub2api answers in English; the errors a friend is likely to meet, in Chinese.
     private static let reasons = [
         "INVALID_CREDENTIALS": "账号或密码不对。",

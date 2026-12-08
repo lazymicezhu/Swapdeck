@@ -1,91 +1,46 @@
+import AppKit
 import Foundation
 import Observation
 
 /// Ciallo and fingerprint checks of the relay's upstream accounts. The checking itself is done by ciallo.py and
 /// fingerprint.py, unchanged from the Ciallo desktop app this came from: they send the requests, judge the replies
-/// and keep the history, marks and keys in their own folder. This store runs them and reads what they write.
+/// and keep the history, marks and keys in their own folder. That folder is on the server now (server/checks), so
+/// checks go on with this Mac shut and the phone sees the same records; this store asks the service there to run
+/// them and follows what they say.
+///
+/// The folder here holds only what the CLI checks (CLIChecks.swift) still run on this Mac, beside their own records.
 @MainActor
 enum CheckFiles {
     nonisolated static let dir = Disk.base.appendingPathComponent("Ciallo", isDirectory: true)
-    nonisolated static var script: String { dir.appendingPathComponent("ciallo.py").path }
-    nonisolated static var fingerprintScript: String { dir.appendingPathComponent("fingerprint.py").path }
     nonisolated static var venvPython: String { dir.appendingPathComponent(".venv/bin/python").path }
     nonisolated static var cliFingerprintScript: String { dir.appendingPathComponent("cli_fingerprint.py").path }
     private static let scripts = ["ciallo.py", "fingerprint.py", "cli_fingerprint.py", "setup_fingerprint.sh", "codex_ciallo_context.json"]
-    private static let records = ["ciallo.config.json", "history.jsonl", "marks.json", "fingerprint.jsonl", "codex_ciallo_context.json"]
 
-    /// The Desktop's Ciallo folder could not be read (no access to Desktop yet); nil once it has been carried over.
-    private(set) static var importNote: String?
-
-    /// The scripts become the ones built into the app; the first time, the Ciallo app's history, marks and keys
-    /// are carried over from its folder on the Desktop.
+    /// The scripts become the ones built into the app.
     static func prepare() {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("ciallo") {
-            for name in scripts {
-                let from = bundled.appendingPathComponent(name), to = dir.appendingPathComponent(name)
-                guard let data = try? Data(contentsOf: from), data != (try? Data(contentsOf: to)) else { continue }
-                try? data.write(to: to, options: .atomic)
-            }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("ciallo") else { return }
+        for name in scripts {
+            let from = bundled.appendingPathComponent(name), to = dir.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: from), data != (try? Data(contentsOf: to)) else { continue }
+            try? data.write(to: to, options: .atomic)
         }
-        importOnce()
     }
 
-    /// Once only. Without access it does not count as done and is tried again next time; checks recorded in between
-    /// go after the old ones.
-    private static func importOnce() {
-        let done = "ciallo.imported"
-        guard !UserDefaults.standard.bool(forKey: done) else { return }
-        let fm = FileManager.default
-        let old = URL(fileURLWithPath: NSHomeDirectory() + "/Desktop/Ciallo")
-        do {
-            _ = try fm.contentsOfDirectory(atPath: old.path)
-        } catch let error as NSError {
-            if error.domain == NSCocoaErrorDomain, error.code == NSFileReadNoSuchFileError {
-                UserDefaults.standard.set(true, forKey: done)
-            } else {
-                importNote = "读不到桌面的 Ciallo 文件夹，原来的检测历史还没带过来：在 系统设置 › 隐私与安全性 › 文件与文件夹 里允许访问「桌面」后重开应用。"
-            }
-            return
-        }
-        for name in records {
-            let from = old.appendingPathComponent(name), to = dir.appendingPathComponent(name)
-            guard fm.fileExists(atPath: from.path) else { continue }
-            if !fm.fileExists(atPath: to.path) {
-                try? fm.copyItem(at: from, to: to)
-            } else if name.hasSuffix(".jsonl"), let before = try? Data(contentsOf: from), let after = try? Data(contentsOf: to), !after.starts(with: before) {
-                try? (before + after).write(to: to, options: .atomic)
-            }
-        }
-        importNote = nil
-        UserDefaults.standard.set(true, forKey: done)
-    }
-
-    nonisolated static func process(_ args: [String], fingerprint: Bool = false, extra: [String: String] = [:]) -> Process {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: fingerprint ? venvPython : "/usr/bin/python3")
-        p.arguments = [fingerprint ? fingerprintScript : script] + args
-        var env = ProcessInfo.processInfo.environment.merging(extra) { _, new in new }
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUNBUFFERED"] = "1"
-        p.environment = env
-        return p
-    }
-
-    /// Runs ciallo.py to the end, off the main thread.
-    nonisolated static func run(_ args: [String], input: Data? = nil) async -> (out: Data, err: String, status: Int32) {
-        await Task.detached(priority: .userInitiated) {
-            let p = process(args)
-            let out = Pipe(), err = Pipe(), inp = Pipe()
-            p.standardOutput = out; p.standardError = err; p.standardInput = inp
-            do { try p.run() } catch { return (Data(), "无法运行 python3：\(error.localizedDescription)", -1) }
-            if let input { inp.fileHandleForWriting.write(input) }
-            try? inp.fileHandleForWriting.close()
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    /// Builds the fingerprint scripts' own Python environment (.venv beside them) with setup_fingerprint.sh.
+    /// Returns the last line it printed when that did not work.
+    nonisolated static func installEnv() async -> String? {
+        await Task.detached {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = [dir.appendingPathComponent("setup_fingerprint.sh").path]
+            let out = Pipe()
+            p.standardOutput = out; p.standardError = out
+            do { try p.run() } catch { return error.localizedDescription }
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
-            return (data, text.trimmingCharacters(in: .whitespacesAndNewlines), p.terminationStatus)
+            if FileManager.default.fileExists(atPath: venvPython) { return nil }
+            return text.split(separator: "\n").last.map(String.init) ?? "未知错误"
         }.value
     }
 }
@@ -167,6 +122,25 @@ private struct CheckBundle: Decodable {
     let configured_accounts: [CheckKey]
     let history: [CheckRecord]
     let fingerprints: [FingerprintRecord]
+    /// The service's own: its fingerprint environment, and the checks under way there (also those started elsewhere).
+    let fingerprint_ready: Bool?
+    let fingerprint_installing: Bool?
+    let fingerprint_setup_error: String?
+    let jobs: [CheckJob]?
+}
+
+private struct CheckJob: Decodable {
+    let id: String
+    let kind: String
+    let names: [String]
+    let done: Bool
+}
+
+/// What one of ciallo.py's own commands printed, run there.
+private struct ScriptReply: Decodable {
+    let out: String
+    let err: String
+    let status: Int
 }
 
 private struct KeyEntry: Codable {
@@ -205,7 +179,7 @@ struct CheckLive: Hashable {
     }
 }
 
-enum CheckKind { case ciallo, fingerprint }
+enum CheckKind: String { case ciallo, fingerprint }
 
 @Observable @MainActor
 final class CheckStore {
@@ -223,19 +197,39 @@ final class CheckStore {
     private(set) var live: [String: CheckLive] = [:]
     private(set) var latest: [String: CheckRecord] = [:]
     private(set) var latestFingerprint: [String: FingerprintRecord] = [:]
-    /// Accounts whose key is being opened on the server.
+    /// By account name, worked out when the records change rather than each time a list draws: the newest check or
+    /// fingerprint, and the name the records last gave it (fingerprints only where no check gives one).
+    private(set) var lastSeen: [String: Date] = [:]
+    private(set) var recordedLabels: [String: String] = [:]
+    /// Accounts whose key is being opened on the server, by id; and by name those of a check under way still
+    /// waiting for theirs, behind the ones ahead of them.
     private(set) var preparing: Set<Int> = []
+    private(set) var waiting: Set<String> = []
     private(set) var fingerprintStatus: String?
+    /// The server's fingerprint environment is there, or being put there.
+    private(set) var hasFingerprintEnv = false
     private(set) var installing = false
     private(set) var message: String?
     private var messageTask: Task<Void, Never>?
-    private var runs = 0
-    /// The scripts now running, and whether they were told to stop rather than left to finish.
-    private var processes: [Process] = []
-    private var stopping = false
 
-    var busy: Bool { runs > 0 || !preparing.isEmpty }
-    var hasFingerprintEnv: Bool { FileManager.default.fileExists(atPath: CheckFiles.venvPython) }
+    /// A check under way on the server that this Mac follows.
+    private struct Run {
+        let kind: CheckKind
+        let names: [String]
+        /// What the scripts call each account, from their `start`.
+        var byIndex: [Int: String] = [:]
+        /// Events taken so far: where a stream that dropped picks up again.
+        var received = 0
+        var fatal: String?
+    }
+    private var runs: [String: Run] = [:]
+    /// Checks whose end was seen here, so a reload that lists them a moment longer does not follow them again.
+    private var ended: Set<String> = []
+    private var stopping = false
+    /// The server's id of each account a check was asked for, to tell which one's key is being opened.
+    private var ids: [String: Int] = [:]
+
+    var busy: Bool { !runs.isEmpty || !preparing.isEmpty || !waiting.isEmpty }
 
     func say(_ text: String?) {
         message = text
@@ -248,108 +242,239 @@ final class CheckStore {
 
     // MARK: Loading
 
-    /// Reads what the scripts have on disk. No network.
+    /// Reads the records, keys and checks under way from the check service.
     func load() async {
-        if !loaded {
-            CheckFiles.prepare()
-            if let note = CheckFiles.importNote { say(note) }
+        switch await AdminStore.shared.checks("data") {
+        case .failure(let failure):
+            // Not signed in yet: the first refresh after signing in reads them.
+            if failure.status != 401 || AdminStore.shared.signedIn { say("读取检测数据失败：\(failure.message)") }
+        case .success(let data):
+            guard let bundle = try? JSONDecoder().decode(CheckBundle.self, from: data) else { say("检测数据无法解析"); return }
+            apply(bundle)
         }
-        let result = await CheckFiles.run(["--app-data-json"])
+    }
+
+    private func apply(_ bundle: CheckBundle) {
         loaded = true
-        guard let bundle = try? JSONDecoder().decode(CheckBundle.self, from: result.out) else {
-            if !result.err.isEmpty { say("读取检测数据失败：\(result.err)") }
-            return
-        }
         keys = bundle.configured_accounts
         history = bundle.history
         fingerprints = bundle.fingerprints
         model = bundle.model; effort = bundle.effort; fingerprintModel = bundle.fingerprint_model
+        hasFingerprintEnv = bundle.fingerprint_ready ?? false
+        installing = bundle.fingerprint_installing ?? false
         // The newest check that says something about the account: one refused for quota does not replace it.
         var newest: [String: CheckRecord] = [:]
         for record in bundle.history where !record.quota { newest[record.account] = record }
         for record in bundle.history where newest[record.account] == nil { newest[record.account] = record }
         latest = newest
         latestFingerprint = Dictionary(bundle.fingerprints.map { ($0.account, $0) }, uniquingKeysWith: { _, new in new })
+        reindex()
         RemovedAccounts.shared.update()
+        // Checks started from the phone, or before this app opened, show here as they go.
+        for job in bundle.jobs ?? [] where !job.done && runs[job.id] == nil && !ended.contains(job.id) {
+            guard let kind = CheckKind(rawValue: job.kind) else { continue }
+            prime(kind, job.names)
+            follow(job.id, kind: kind, names: job.names)
+        }
+    }
+
+    private func reindex() {
+        var seen: [String: Date] = [:], labels: [String: String] = [:]
+        for record in history {
+            labels[record.account] = record.label
+            if let date = record.date, date > seen[record.account] ?? .distantPast { seen[record.account] = date }
+        }
+        for print in fingerprints {
+            if let label = print.label, labels[print.account] == nil { labels[print.account] = label }
+            if let date = print.date, date > seen[print.account] ?? .distantPast { seen[print.account] = date }
+        }
+        lastSeen = seen; recordedLabels = labels
     }
 
     // MARK: Checking
 
-    /// Checks one of the relay's accounts, opening its own group and key on the server first when there is no key
-    /// for it here. The key is filed under the account's name on the relay, so earlier history under that name
-    /// carries on.
-    func check(_ account: ServerAccount, kind: CheckKind) async {
-        guard !preparing.contains(account.id) else { return }
-        if !hasKey(account.name) {
-            preparing.insert(account.id)
-            defer { preparing.remove(account.id) }
-            let key: String
-            switch await AdminStore.shared.checkKey(for: account) {
-            case .success(let value): key = value
-            case .failure(let failure): say(failure.message); return
-            }
-            if let error = await editKeys({ $0.append(KeyEntry(label: account.label, name: account.name, api_key: key)) }) { say(error); return }
-            await load()
+    /// Checks these accounts on the server, all in one go. Those without a key get theirs opened there first, one
+    /// after another, in this admin's name; the key is filed under the account's name on the relay, so earlier
+    /// history under that name carries on. Accounts already being checked are left to it.
+    func start(_ kind: CheckKind, _ accounts: [SiteAccount]) async {
+        if kind == .fingerprint, !hasFingerprintEnv { say("服务器上还没有装好指纹检测环境，在「账号」右边的菜单里安装。"); return }
+        let taken = Set(runs.values.flatMap(\.names)).union(waiting)
+        let targets = accounts.filter { !taken.contains($0.name) }
+        guard !targets.isEmpty else { return }
+        for account in targets { if let id = account.server?.id { ids[account.name] = id } }
+        let names = targets.map(\.name)
+        prime(kind, names)
+        let body: [String: Any] = ["kind": kind.rawValue, "accounts": targets.map { account -> [String: Any] in
+            var item: [String: Any] = ["name": account.name]
+            if let id = account.server?.id { item["id"] = id }
+            return item
+        }]
+        let reply = await AdminStore.shared.checks("run", body: body)
+        guard case .success(let data) = reply,
+              let id = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["job"] as? String else {
+            if case .failure(let failure) = reply { say("没能开始检测：\(failure.message)") } else { say("检测服务的回应无法解析") }
+            settle(kind, names, error: nil)
+            return
         }
-        run(kind, names: [account.name])
+        follow(id, kind: kind, names: names)
     }
 
-    func run(_ kind: CheckKind, names: [String]) {
-        switch kind {
-        case .ciallo: runCiallo(names)
-        case .fingerprint: runFingerprint(names)
+    /// Shows the accounts as being checked: those with a key at once, the others as waiting for theirs.
+    private func prime(_ kind: CheckKind, _ names: [String]) {
+        for name in names {
+            if hasKey(name) { begin(kind, name) } else { waiting.insert(name) }
         }
+        if kind == .fingerprint { fingerprintStatus = "正在准备指纹参考库…" }
+    }
+
+    private func begin(_ kind: CheckKind, _ name: String) {
+        var state = live[name] ?? CheckLive()
+        switch kind {
+        case .ciallo:
+            state.phase = .locating; state.reply = ""; state.firstToken = nil; state.error = nil; state.lastFingerprint = false
+        case .fingerprint:
+            state.fingerprinting = true; state.rounds = [.init(), .init(), .init()]; state.fingerprintError = nil; state.lastFingerprint = true
+        }
+        live[name] = state
+    }
+
+    /// Ends what is left of these accounts' check, with the error to show unless it was stopped on purpose.
+    private func settle(_ kind: CheckKind, _ names: [String], error: String?) {
+        for name in names {
+            var unstarted = waiting.remove(name) != nil
+            if let id = ids[name], preparing.remove(id) != nil { unstarted = true }
+            switch kind {
+            case .ciallo:
+                guard unstarted || live[name]?.running == true else { continue }
+                var state = live[name] ?? CheckLive()
+                state.phase = .idle
+                if let error { state.error = error }
+                live[name] = state
+            case .fingerprint:
+                guard unstarted || live[name]?.fingerprinting == true else { continue }
+                var state = live[name] ?? CheckLive()
+                state.fingerprinting = false
+                if let error { state.fingerprintError = error }
+                live[name] = state
+            }
+        }
+        if !runs.values.contains(where: { $0.kind == .fingerprint }) { fingerprintStatus = nil }
     }
 
     /// Ends every check now running. What an account had already answered is kept; the rest is left as it was.
     func stop() {
-        guard runs > 0 else { return }
-        stopping = true  // also keeps a Ciallo run still looking up exits from starting
-        for process in processes where process.isRunning { process.terminate() }
-    }
-
-    private func finished(_ process: Process) {
-        runs -= 1
-        processes.removeAll { $0 === process }
-    }
-
-    private func targets(_ names: [String], skip: (CheckLive) -> Bool) -> [CheckKey] {
-        keys.filter { names.contains($0.name) && !skip(live[$0.name] ?? CheckLive()) }
-    }
-
-    private func runCiallo(_ names: [String]) {
-        let targets = targets(names) { $0.running }
-        guard !targets.isEmpty else { return }
-        for target in targets {
-            var state = live[target.name] ?? CheckLive()
-            state.phase = .locating; state.reply = ""; state.firstToken = nil; state.error = nil; state.lastFingerprint = false
-            live[target.name] = state
-        }
-        let byIndex = Dictionary(uniqueKeysWithValues: targets.map { ($0.index, $0.name) })
-        runs += 1
+        guard !runs.isEmpty else { return }
+        stopping = true
         Task {
-            // Each account claims the time zone of the IP its requests leave from.
-            let (exits, problems) = await CheckExits.lookup(targets.map(\.name))
-            if stopping {
-                runs -= 1
-                for name in byIndex.values where live[name]?.phase == .locating { live[name]?.phase = .idle }
-                if runs == 0 { stopping = false }
-                return
+            if case .failure(let failure) = await AdminStore.shared.checks("stop", body: [String: Any]()) { say("停止失败：\(failure.message)") }
+        }
+    }
+
+    // MARK: Following a check
+
+    private func follow(_ id: String, kind: CheckKind, names: [String]) {
+        runs[id] = Run(kind: kind, names: names)
+        Task { await read(id) }
+    }
+
+    /// Takes the check's events as they come, picking up where it left off when the stream drops, until its end.
+    private func read(_ id: String) async {
+        var failures = 0, renew = false
+        while let run = runs[id] {
+            guard let token = await AdminStore.shared.token(renew: renew) else {
+                lose(id, "登录已失效，看不到这次检测的进度了。"); return
             }
-            if !problems.isEmpty { say("这些账号用快照默认时区：" + problems.joined(separator: "；")) }
-            let json = (try? JSONEncoder().encode(exits)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-            for name in byIndex.values where live[name]?.phase == .locating { live[name]?.phase = .connecting }
-            let process = CheckFiles.process(["--events"] + targets.map { String($0.index) }, extra: ["CIALLO_EXITS": json])
-            processes.append(process)
-            let stderr = await stream(process) { event in
-                self.cialloEvent(event, names: byIndex)
+            renew = false
+            let inbox = Inbox()
+            let from = run.received
+            let status: Int
+            do {
+                status = try await Task.detached(priority: .userInitiated) {
+                    let (lines, status) = try await Sub2API.checkEvents(job: id, from: from, token: token)
+                    guard status == 200 else { return status }
+                    for try await line in lines {
+                        if inbox.put(line) { Task { @MainActor in self.drain(id, inbox) } }
+                    }
+                    return status
+                }.value
+            } catch { status = 0 }
+            drain(id, inbox)
+            guard runs[id] != nil else { return }  // its end came in
+            switch status {
+            case 200: failures = 0
+            case 401: renew = true; failures += 1
+            case 404: lose(id, "服务器上已经找不到这次检测了。"); return
+            default: failures += 1
             }
-            finished(process)
-            for name in byIndex.values where live[name]?.running == true {
-                live[name]?.phase = .idle
-                if !stopping { live[name]?.error = "检测脚本意外退出。" + stderr }
+            if failures >= 6 { lose(id, "和服务器上的检测服务断开了，检测可能还在进行，稍后刷新看看。"); return }
+            try? await Task.sleep(for: .seconds(failures == 0 ? 0.5 : 2))
+        }
+    }
+
+    private func drain(_ id: String, _ inbox: Inbox) {
+        for line in inbox.take() {
+            guard runs[id] != nil else { return }
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+            handle(id, event)
+        }
+    }
+
+    /// Lost track of it: shown as ended here. A reload follows it again if it is still going on the server.
+    private func lose(_ id: String, _ text: String) {
+        guard let run = runs.removeValue(forKey: id) else { return }
+        settle(run.kind, run.names, error: text)
+        if runs.isEmpty { stopping = false }
+    }
+
+    private func handle(_ id: String, _ event: [String: Any]) {
+        guard let run = runs[id] else { return }
+        let type = event["type"] as? String ?? ""
+        guard type != "ping" else { return }
+        runs[id]?.received += 1
+        let name = event["name"] as? String ?? ""
+        switch type {
+        case "note": say(event["message"] as? String)
+        case "preparing":
+            waiting.remove(name)
+            if let account = ids[name] ?? AdminStore.shared.accounts.first(where: { $0.name == name })?.id {
+                ids[name] = account
+                preparing.insert(account)
             }
-            if runs == 0 { stopping = false }
+        case "key":
+            if let account = ids[name] { preparing.remove(account) }
+            waiting.remove(name)
+            if !stopping { begin(run.kind, name) }
+        case "problem":
+            settle(run.kind, [name], error: event["message"] as? String ?? "未知错误")
+        case "start":
+            let indexes = Set((event["indexes"] as? [Any] ?? []).compactMap(Sub2API.int))
+            var byIndex: [Int: String] = [:]
+            for item in event["accounts"] as? [[String: Any]] ?? [] {
+                if let index = Sub2API.int(item["index"]), indexes.contains(index), let name = item["name"] as? String { byIndex[index] = name }
+            }
+            runs[id]?.byIndex = byIndex
+            if run.kind == .ciallo {
+                for name in byIndex.values where live[name]?.phase == .locating { live[name]?.phase = .connecting }
+            }
+        case "fatal": runs[id]?.fatal = event["message"] as? String ?? "未知错误"
+        case "exit": finish(id, event)
+        default:
+            switch run.kind {
+            case .ciallo: cialloEvent(event, names: run.byIndex)
+            case .fingerprint: fingerprintEvent(event, names: run.byIndex)
+            }
+        }
+    }
+
+    private func finish(_ id: String, _ event: [String: Any]) {
+        guard let run = runs.removeValue(forKey: id) else { return }
+        ended.insert(id)
+        let stopped = stopping || event["stopped"] as? Bool == true
+        let stderr = event["stderr"] as? String ?? ""
+        let error = run.fatal ?? ((run.kind == .ciallo ? "检测脚本意外退出。" : "指纹检测脚本意外退出。") + stderr)
+        settle(run.kind, run.names, error: stopped ? nil : error)
+        if runs.isEmpty { stopping = false }
+        Task {
             await load()
             // What the check used shows on the server right away, not at the next minute.
             await AdminStore.shared.refresh()
@@ -357,16 +482,8 @@ final class CheckStore {
     }
 
     private func cialloEvent(_ event: [String: Any], names: [Int: String]) {
-        let type = event["type"] as? String ?? ""
-        if type == "fatal" {
-            for name in names.values where live[name]?.running == true {
-                live[name]?.phase = .idle
-                live[name]?.error = event["message"] as? String ?? "未知错误"
-            }
-            return
-        }
-        guard let index = event["index"] as? Int, let name = names[index] else { return }
-        switch type {
+        guard let index = Sub2API.int(event["index"]), let name = names[index] else { return }
+        switch event["type"] as? String ?? "" {
         case "connected": live[name]?.phase = .waiting
         case "thinking": if live[name]?.phase != .replying { live[name]?.phase = .thinking }
         case "first_token":
@@ -380,41 +497,14 @@ final class CheckStore {
             live[name]?.phase = .idle
             if let data = try? JSONSerialization.data(withJSONObject: event["record"] ?? [:]),
                let record = try? JSONDecoder().decode(CheckRecord.self, from: data) {
-                history.append(record)
+                // A check followed again from its start says what the records already have.
+                if !history.contains(where: { $0.id == record.id }) {
+                    history.append(record)
+                    reindex()
+                }
                 if !record.quota || latest[name] == nil { latest[name] = record }
             }
         default: break
-        }
-    }
-
-    private func runFingerprint(_ names: [String]) {
-        guard hasFingerprintEnv else { say("还没有安装指纹检测环境，在「账号」右边的菜单里安装。"); return }
-        let targets = targets(names) { $0.fingerprinting }
-        guard !targets.isEmpty else { return }
-        for target in targets {
-            var state = live[target.name] ?? CheckLive()
-            state.fingerprinting = true; state.rounds = [.init(), .init(), .init()]; state.fingerprintError = nil; state.lastFingerprint = true
-            live[target.name] = state
-        }
-        fingerprintStatus = "正在准备指纹参考库…"
-        let byIndex = Dictionary(uniqueKeysWithValues: targets.map { ($0.index, $0.name) })
-        let process = CheckFiles.process(["--events"] + targets.map { String($0.index) }, fingerprint: true)
-        processes.append(process)
-        runs += 1
-        Task {
-            let stderr = await stream(process) { event in
-                self.fingerprintEvent(event, names: byIndex)
-            }
-            finished(process)
-            fingerprintStatus = nil
-            for name in byIndex.values where live[name]?.fingerprinting == true {
-                live[name]?.fingerprinting = false
-                if !stopping { live[name]?.fingerprintError = "指纹检测脚本意外退出。" + stderr }
-            }
-            if runs == 0 { stopping = false }
-            await load()
-            // What the check used shows on the server right away, not at the next minute.
-            await AdminStore.shared.refresh()
         }
     }
 
@@ -423,15 +513,9 @@ final class CheckStore {
         switch type {
         case "status": fingerprintStatus = event["message"] as? String; return
         case "ready": fingerprintStatus = nil; return
-        case "fatal":
-            for name in names.values where live[name]?.fingerprinting == true {
-                live[name]?.fingerprinting = false
-                live[name]?.fingerprintError = event["message"] as? String ?? "未知错误"
-            }
-            return
         default: break
         }
-        guard let index = event["index"] as? Int, let name = names[index] else { return }
+        guard let index = Sub2API.int(event["index"]), let name = names[index] else { return }
         if type == "sample", let round = event["round"] as? Int, live[name]?.rounds.indices.contains(round) == true {
             var value = live[name]!.rounds[round]
             value.expected = event["expected"] as? Int ?? value.expected
@@ -439,19 +523,23 @@ final class CheckStore {
             let state = event["state"] as? String
             value.done = state == "complete" || state == "truncated"
             value.failed = state == "failed"
-            live[name]?.rounds[round] = value
+            // Writing the same value back would still redraw everything that reads `live`.
+            if value != live[name]!.rounds[round] { live[name]?.rounds[round] = value }
         } else if type == "result" {
             live[name]?.fingerprinting = false
             if let data = try? JSONSerialization.data(withJSONObject: event["record"] ?? [:]),
                let record = try? JSONDecoder().decode(FingerprintRecord.self, from: data) {
-                fingerprints.append(record)
+                if !fingerprints.contains(where: { $0.id == record.id }) {
+                    fingerprints.append(record)
+                    reindex()
+                }
                 latestFingerprint[name] = record
             }
         }
     }
 
-    /// Runs a script that prints one JSON event per line, handing each to `handle` here. Returns what it wrote to
-    /// stderr.
+    /// Runs a script here that prints one JSON event per line, handing each to `handle`. Returns what it wrote to
+    /// stderr. The CLI checks still run on this Mac.
     func stream(_ process: Process, handle: @escaping @MainActor ([String: Any]) -> Void) async -> String {
         await Task.detached(priority: .userInitiated) {
             let out = Pipe(), err = Pipe()
@@ -459,22 +547,28 @@ final class CheckStore {
             do { try process.run() } catch { return "无法启动：\(error.localizedDescription)" }
             let reader = out.fileHandleForReading
             var buffer = Data()
-            func emit(_ line: Data) async {
-                let copy = Data(line)
+            // Every whole line one read brings goes over in a single hop, so a burst of events is one update here
+            // rather than one each.
+            func emit(_ lines: [Data]) async {
+                guard !lines.isEmpty else { return }
                 await MainActor.run {
-                    if let event = try? JSONSerialization.jsonObject(with: copy) as? [String: Any] { handle(event) }
+                    for line in lines {
+                        if let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { handle(event) }
+                    }
                 }
             }
             while true {
                 let chunk = reader.availableData
                 if chunk.isEmpty { break }
                 buffer.append(chunk)
+                var lines: [Data] = []
                 while let newline = buffer.firstIndex(of: 0x0A) {
-                    await emit(buffer[buffer.startIndex..<newline])
+                    lines.append(Data(buffer[buffer.startIndex..<newline]))
                     buffer.removeSubrange(buffer.startIndex...newline)
                 }
+                await emit(lines)
             }
-            if !buffer.isEmpty { await emit(buffer) }
+            if !buffer.isEmpty { await emit([buffer]) }
             let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             process.waitUntilExit()
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -483,20 +577,35 @@ final class CheckStore {
 
     // MARK: Marks and keys
 
+    /// One of ciallo.py's own commands, run by the service beside the records.
+    private func script(_ args: [String], input: Data? = nil) async -> (out: Data, err: String, status: Int) {
+        var body: [String: Any] = ["args": args]
+        if let input { body["input"] = String(decoding: input, as: UTF8.self) }
+        switch await AdminStore.shared.checks("script", body: body) {
+        case .failure(let failure): return (Data(), failure.message, -1)
+        case .success(let data):
+            guard let reply = try? JSONDecoder().decode(ScriptReply.self, from: data) else { return (Data(), "检测服务的回应无法解析", -1) }
+            return (Data(reply.out.utf8), reply.err, reply.status)
+        }
+    }
+
     /// 正常 or 异常 by hand, or nil to clear.
     func mark(_ record: CheckRecord, _ value: String?) {
         for i in history.indices where history[i].id == record.id { history[i].mark = value }
         if latest[record.account]?.id == record.id { latest[record.account]?.mark = value }
-        Task { _ = await CheckFiles.run(["--mark", record.time, record.account, value ?? "清除"]) }
+        Task {
+            let done = await script(["--mark", record.time, record.account, value ?? "清除"])
+            if done.status != 0 { say("标记没有保存：\(done.err)") }
+        }
     }
 
     /// Rewrites the key list through ciallo.py, which keeps the rest of its settings.
     private func editKeys(_ change: (inout [KeyEntry]) -> Void) async -> String? {
-        let read = await CheckFiles.run(["--accounts-json"])
+        let read = await script(["--accounts-json"])
         guard var entries = (try? JSONDecoder().decode(KeyFile.self, from: read.out))?.accounts else { return "读取 Key 配置失败：\(read.err)" }
         change(&entries)
         guard let body = try? JSONEncoder().encode(entries) else { return "Key 配置无法编码" }
-        let saved = await CheckFiles.run(["--save-accounts"], input: body)
+        let saved = await script(["--save-accounts"], input: body)
         return saved.status == 0 ? nil : "保存 Key 配置失败：\(saved.err)"
     }
 
@@ -510,7 +619,7 @@ final class CheckStore {
         let names = Set(accounts.map(\.name))
         let orphans = Set(keys.map(\.name)).subtracting(names).subtracting(strangers)
         guard !orphans.isEmpty else { return }
-        let read = await CheckFiles.run(["--accounts-json"])
+        let read = await script(["--accounts-json"])
         guard let entries = (try? JSONDecoder().decode(KeyFile.self, from: read.out))?.accounts else { return }
         let owners = await AdminStore.shared.checkKeyOwners()
         let byID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -530,21 +639,21 @@ final class CheckStore {
             } else { strangers.insert(entry.name) }
         }
         guard !renames.isEmpty, !busy, let body = try? JSONEncoder().encode(renames) else { return }
-        let done = await CheckFiles.run(["--rename-accounts"], input: body)
+        let done = await script(["--rename-accounts"], input: body)
         if done.status != 0 { say("跟随服务器改名失败：\(done.err)"); return }
         await load()
         say("服务器上有 \(renames.count) 个账号改了名，检测记录已跟到新名字下")
     }
 
-    /// Forgets the key kept here for an account; its history and marks stay.
+    /// Forgets the key kept for an account; its history and marks stay.
     func removeKey(_ name: String) async {
         guard !busy else { say("检测进行中，稍后再试。"); return }
         if let error = await editKeys({ $0.removeAll { $0.name == name } }) { say(error) }
         await load()
     }
 
-    /// Deletes an account everywhere: from the server (with its check group and key) and its key here.
-    /// Its history and marks stay on disk, but nothing shows it any more.
+    /// Deletes an account everywhere: from the server (with its check group and key) and its key in the records.
+    /// Its history and marks stay, but nothing shows it any more.
     func deleteAccount(_ account: SiteAccount) async {
         guard !busy else { say("检测进行中，稍后再试。"); return }
         if let server = account.server, let error = await AdminStore.shared.deleteAccount(server) { say(error); return }
@@ -553,17 +662,17 @@ final class CheckStore {
         say("已删除 \(account.label)")
     }
 
-    /// Deletes for good what is kept here for accounts gone from the server: their keys, history, fingerprints and marks.
+    /// Deletes for good what is kept for accounts gone from the server: their keys, history, fingerprints and marks.
     func forget(_ names: [String]) async {
         guard !busy else { say("检测进行中，稍后再试。"); return }
         guard let body = try? JSONEncoder().encode(names) else { return }
-        let done = await CheckFiles.run(["--forget-accounts"], input: body)
+        let done = await script(["--forget-accounts"], input: body)
         if done.status != 0 { say("删除记录失败：\(done.err)"); return }
         await load()
         say(names.count == 1 ? "已删除这个账号的检测记录" : "已删除 \(names.count) 个账号的检测记录")
     }
 
-    /// Removes the groups and keys opened on the server for checks, and those keys from the list here.
+    /// Removes the groups and keys opened on the server for checks, and those keys from the records.
     func removeServerKeys() async {
         guard !busy else { say("检测进行中，稍后再试。"); return }
         let result = await AdminStore.shared.removeCheckKeys()
@@ -575,28 +684,63 @@ final class CheckStore {
         await AdminStore.shared.refresh()
     }
 
-    /// Builds the fingerprint check's own Python environment (.venv beside the scripts) with setup_fingerprint.sh.
+    /// Has the service build the fingerprint check's Python environment on the server, and waits for it.
     func installFingerprintEnv() async {
         guard !installing else { return }
         installing = true
         defer { installing = false }
-        say("正在安装指纹检测环境…")
-        let output: String = await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/sh")
-            p.arguments = [CheckFiles.dir.appendingPathComponent("setup_fingerprint.sh").path]
-            let out = Pipe()
-            p.standardOutput = out; p.standardError = out
-            do { try p.run() } catch { return error.localizedDescription }
-            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            p.waitUntilExit()
-            return text
-        }.value
-        say(hasFingerprintEnv ? "指纹检测环境已就绪" : "安装失败：\(output.split(separator: "\n").last.map(String.init) ?? "未知错误")")
+        say("正在服务器上安装指纹检测环境…")
+        if case .failure(let failure) = await AdminStore.shared.checks("setup-fingerprint", method: "POST") {
+            say("安装失败：\(failure.message)"); return
+        }
+        var problem: String?
+        for _ in 0..<200 {  // about 10 minutes
+            try? await Task.sleep(for: .seconds(3))
+            guard case .success(let data) = await AdminStore.shared.checks("data"),
+                  let bundle = try? JSONDecoder().decode(CheckBundle.self, from: data) else { continue }
+            apply(bundle)
+            installing = true
+            if bundle.fingerprint_installing != true { problem = bundle.fingerprint_setup_error; break }
+        }
+        say(hasFingerprintEnv ? "指纹检测环境已就绪" : "安装失败：\(problem ?? "等了 10 分钟还没装好")")
     }
 
+    /// The records as a spreadsheet, made on the server and opened here.
     func exportCSV() async {
-        let result = await CheckFiles.run(["--export"])
-        say(result.status == 0 ? "已导出并打开 history.csv" : "导出失败：\(result.err)")
+        switch await AdminStore.shared.checks("export") {
+        case .failure(let failure): say("导出失败：\(failure.message)")
+        case .success(let data):
+            let url = CheckFiles.dir.appendingPathComponent("history.csv")
+            do {
+                try FileManager.default.createDirectory(at: CheckFiles.dir, withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch { say("导出失败：\(error.localizedDescription)"); return }
+            NSWorkspace.shared.open(url)
+            say("已导出并打开 history.csv")
+        }
+    }
+}
+
+/// Lines read off the network, handed over to the main actor in batches: all that came while it was busy, so a
+/// burst of events is one update rather than one each.
+private final class Inbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    private var queued = false
+
+    /// Keeps the line; true when nothing is queued to take it yet.
+    func put(_ line: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        lines.append(line)
+        if queued { return false }
+        queued = true
+        return true
+    }
+
+    func take() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        queued = false
+        defer { lines = [] }
+        return lines
     }
 }

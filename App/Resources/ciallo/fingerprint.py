@@ -34,7 +34,9 @@ UPGRADE_EVERY = 24 * 3600
 DEFAULT_MODEL = "gpt-6.2-sol"
 # 被判「不像模型写的」（not_model）时自动重测，最多共测这么多轮，都这样才报错。
 NOT_MODEL_ATTEMPTS = 3
-UV_CANDIDATES = [Path.home() / ".local/bin/uv", Path("/opt/homebrew/bin/uv"), Path("/usr/local/bin/uv")]
+# 采样进度（已写出几个数）发给界面的最短间隔，秒。状态变化（写完、失败）不受限。
+SAMPLE_EVERY = 1.0
+UV_CANDIDATES =[Path.home() / ".local/bin/uv", Path("/opt/homebrew/bin/uv"), Path("/usr/local/bin/uv")]
 
 
 def upgrade_package(say):
@@ -92,12 +94,18 @@ def detect_one(detector, cfg, index, send):
     rounds = {}
     started = time.monotonic()
 
+    sent = {}  # 第 i 轮上次发给界面的 (状态, 个数, 时刻)
+
     def on_sample(i, s):
-        prev = rounds.get(i)
         rounds[i] = s
-        # 文字每变一点都会回调，只在状态或个数变化时发给界面
-        if prev and prev["state"] == s["state"] and prev["count"] == s["count"]:
-            return
+        # 文字每变一点都会回调。状态变了立刻发；只是个数涨了，每轮最多每 SAMPLE_EVERY 秒发一次，
+        # 不然几个账号同时写数字，界面每秒要收上百条进度。
+        now = time.monotonic()
+        last = sent.get(i)
+        if last and last[0] == s["state"]:
+            if last[1] == s["count"] or now - last[2] < SAMPLE_EVERY:
+                return
+        sent[i] = (s["state"], s["count"], now)
         send({
             "type": "sample", "round": i, "state": s["state"], "count": s["count"],
             "expected": s["expected_count"], "first_byte_ms": s["first_byte_ms"], "error": s["error"],
@@ -107,6 +115,7 @@ def detect_one(detector, cfg, index, send):
     retried = []  # 被判 not_model 而重测掉的那几轮，留着排查
     for attempt in range(1, NOT_MODEL_ATTEMPTS + 1):
         rounds.clear()
+        sent.clear()
         try:
             result = detector.detect(ciallo.BASE_URL, account["api_key"], model, api="responses",
                                      parallel=1, count=3, on_sample=on_sample)

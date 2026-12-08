@@ -136,6 +136,9 @@ final class AdminStore {
     /// Why 用户 may be out of date: the last read of the users failed.
     private(set) var usersNote: String?
     private(set) var recent: [ServerRequest] = []
+    /// What the whole server cost in each clock hour (the start of the hour), every group and key, over the last
+    /// 90 days; empty until read. 号池's chart.
+    private(set) var hourlyCost: [Date: Double] = [:]
     var rankDays = 1 { didSet { if rankDays != oldValue { Task { await loadUsers() } } } }
     private(set) var refreshing = false
     private(set) var refreshedAt: Date?
@@ -209,7 +212,7 @@ final class AdminStore {
         try? Secrets.set([Self.ownAccess: nil, Self.ownRefresh: nil])
         accessKey = Self.ownAccess; refreshKey = Self.ownRefresh
         signedIn = false; email = nil; userID = nil
-        accounts = []; accountsRead = false; chatGPTGroupID = nil; overview = nil; ranking = []; usersNote = nil; recent = []
+        accounts = []; accountsRead = false; chatGPTGroupID = nil; overview = nil; ranking = []; usersNote = nil; recent = []; hourlyCost = [:]
     }
 
     /// An authorized call; an expired access token is renewed once.
@@ -222,6 +225,24 @@ final class AdminStore {
         guard let refresh = Secrets.get(refreshKey), case .success(let renewed) = await Sub2API.refresh(refresh) else { return .failure(expired) }
         try? Secrets.set([accessKey: renewed.access, refreshKey: renewed.refresh ?? refresh])
         return await Sub2API.call(path, method: method, query: query, body: body, token: renewed.access)
+    }
+
+    /// The access token, renewed first when `renew`; nil when signed out or it cannot be renewed.
+    func token(renew: Bool = false) async -> String? {
+        if !renew { return Secrets.get(accessKey) }
+        guard let refresh = Secrets.get(refreshKey), case .success(let renewed) = await Sub2API.refresh(refresh) else { return nil }
+        try? Secrets.set([accessKey: renewed.access, refreshKey: renewed.refresh ?? refresh])
+        return renewed.access
+    }
+
+    /// A call to the check service beside the relay, signed in as this admin; an expired token is renewed once.
+    func checks(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<Data, Sub2API.Failure> {
+        for renew in [false, true] {
+            guard let token = await token(renew: renew) else { break }
+            let result = await Sub2API.checks(path, method: method, query: query, body: body, token: token)
+            guard case .failure(let failure) = result, failure.status == 401 else { return result }
+        }
+        return .failure(Sub2API.Failure(status: 401, message: "登录已失效，请重新登录。"))
     }
 
     // MARK: Reading
@@ -240,13 +261,34 @@ final class AdminStore {
             async let b: Void = loadOverview()
             async let c: Void = loadUsers()
             async let d: Void = loadGroups()
-            _ = await (a, b, c, d)
+            async let e: Void = loadHourlyCost()
+            _ = await (a, b, c, d, e)
+            // After the others, so a renewed token is the one it goes with.
+            await loadHistory()
         } while again && signedIn
+        // The checks live on the server too: read once signed in, if the page asked before that.
+        if !CheckStore.shared.loaded { await CheckStore.shared.load() }
         await CheckStore.shared.follow(accounts)
         RemovedAccounts.shared.update()
     }
 
     private var again = false
+
+    /// What the server's recorder read since last time, into UsageHistory: it goes on reading while this Mac
+    /// sleeps, and while it is up to date this Mac writes no readings of its own. Out of reach, this Mac records.
+    private func loadHistory() async {
+        let history = UsageHistory.shared
+        guard let token = Secrets.get(accessKey),
+              let data = await Sub2API.recorder("history", query: [URLQueryItem(name: "since", value: Self.isoPlain.string(from: history.remoteCursor))], token: token),
+              let reply = try? JSONDecoder.iso.decode(UsageHistory.RemoteReply.self, from: data) else {
+            history.remoteFresh = false
+            return
+        }
+        history.merge(reply)
+        if reply.failures >= 3 {
+            message = "服务器记录器已连续 \(reply.failures) 次没读到额度" + (reply.error.map { "：\($0)" } ?? "")
+        }
+    }
 
     /// Finds the ChatGPT group by name, whatever its case. A failed read keeps what was found before.
     private func loadGroups() async {
@@ -328,6 +370,26 @@ final class AdminStore {
             overviewNote = "读不到服务器负载（\(failure.message)）。需要在 sub2api 里开启运维监控。"
         }
     }
+
+    /// The server's cost by clock hour. sub2api names each hour in its database's time zone ("2026-12-07 15:00"),
+    /// Asia/Hong_Kong on this server; a failed read keeps what was read before.
+    private func loadHourlyCost() async {
+        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"; day.timeZone = Self.databaseZone
+        let end = Date(), start = end.addingTimeInterval(-89 * 86400)
+        let query = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
+                     URLQueryItem(name: "granularity", value: "hour"), URLQueryItem(name: "timezone", value: Self.databaseZone.identifier)]
+        guard case .success(let data) = await api("admin/dashboard/trend", query: query) else { return }
+        var out: [Date: Double] = [:]
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = Self.databaseZone
+        for row in data["trend"] as? [[String: Any]] ?? [] {
+            let n = (row["date"] as? String ?? "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            guard n.count >= 4, let hour = calendar.date(from: DateComponents(year: n[0], month: n[1], day: n[2], hour: n[3])) else { continue }
+            out[hour, default: 0] += Sub2API.number(row["cost"]) ?? Sub2API.number(row["actual_cost"]) ?? 0
+        }
+        hourlyCost = out
+    }
+
+    static let databaseZone = TimeZone(identifier: "Asia/Hong_Kong") ?? .current
 
     /// The server's users who used anything in the chosen days, with what they used. Users with nothing, and users
     /// deleted on the server (their usage too), are left out. A read that ends after the days were switched is dropped.
@@ -469,12 +531,25 @@ final class AdminStore {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
     }()
 
+    /// Strings already read, so the same record's time is parsed once rather than on every redraw (ISO8601DateFormatter
+    /// is slow, and the lists and lanes ask for hundreds of record times each time they draw).
+    nonisolated(unsafe) private static var parsed: [String: Date?] = [:]
+    nonisolated private static let parsedLock = NSLock()
+
     /// An RFC 3339 string, or Unix seconds.
     nonisolated static func date(_ value: Any?) -> Date? {
         if let s = value as? String, !s.isEmpty {
-            if let d = isoFraction.date(from: s) ?? isoPlain.date(from: s) { return d }
-            if let n = Double(s), n > 0 { return Date(timeIntervalSince1970: n) }
-            return nil
+            parsedLock.lock()
+            let known = parsed[s]
+            parsedLock.unlock()
+            if let known { return known }
+            var d = isoFraction.date(from: s) ?? isoPlain.date(from: s)
+            if d == nil, let n = Double(s), n > 0 { d = Date(timeIntervalSince1970: n) }
+            parsedLock.lock()
+            if parsed.count > 20_000 { parsed.removeAll(keepingCapacity: true) }
+            parsed[s] = .some(d)
+            parsedLock.unlock()
+            return d
         }
         if let n = Sub2API.number(value), n > 0 { return Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n) }
         return nil
@@ -482,63 +557,8 @@ final class AdminStore {
 
     // MARK: Check keys
 
-    /// The key that reaches only this account: an exclusive group holding just it, open to the admin, and a key
-    /// in that group — found if they exist, made if not. Requests with the key go through the gateway like any
-    /// user's, so a check sees what users see.
-    func checkKey(for account: ServerAccount) async -> Result<String, Sub2API.Failure> {
-        let name = Self.prefix + String(account.id)
-        func fail(_ step: String, _ failure: Sub2API.Failure) -> Result<String, Sub2API.Failure> {
-            .failure(Sub2API.Failure(status: failure.status, message: "\(step)失败：\(failure.message)"))
-        }
-        // 1. The group.
-        var groupID: Int?
-        switch await api("admin/groups/all") {
-        case .success(let data): groupID = Sub2API.list(data).first { $0["name"] as? String == name }.flatMap { Sub2API.int($0["id"]) }
-        case .failure(let failure): return fail("读取分组", failure)
-        }
-        if groupID == nil {
-            let body: [String: Any] = ["name": name, "description": "切号检测专用：只含账号 \(account.name)", "platform": account.platform,
-                                       "rate_multiplier": 1, "is_exclusive": true, "subscription_type": "standard"]
-            switch await api("admin/groups", body: body) {
-            case .success(let data): groupID = Sub2API.int(data["id"])
-            case .failure(let failure): return fail("创建分组", failure)
-            }
-        }
-        guard let groupID else { return .failure(Sub2API.Failure(message: "创建分组的响应无法解析")) }
-        // 2. The account in it, keeping the groups it already serves.
-        switch await api("admin/accounts/\(account.id)") {
-        case .success(let data):
-            let current = (data["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int)
-            if !current.contains(groupID) {
-                if case .failure(let failure) = await api("admin/accounts/\(account.id)", method: "PUT", body: ["group_ids": current + [groupID]]) {
-                    return fail("把账号加入分组", failure)
-                }
-            }
-        case .failure(let failure): return fail("读取账号", failure)
-        }
-        // 3. The admin allowed to open keys in it.
-        switch await api("user/profile") {
-        case .success(let me):
-            let allowed = (me["allowed_groups"] as? [Any] ?? []).compactMap(Sub2API.int)
-            if !allowed.contains(groupID), let id = Sub2API.int(me["id"]) {
-                if case .failure(let failure) = await api("admin/users/\(id)", method: "PUT", body: ["allowed_groups": allowed + [groupID]]) {
-                    return fail("授权分组", failure)
-                }
-            }
-        case .failure(let failure): return fail("读取登录信息", failure)
-        }
-        // 4. The key.
-        for item in await ownKeys() where item["name"] as? String == name && Sub2API.int(item["group_id"]) == groupID
-            && (item["status"] as? String ?? "active") == "active" {
-            if let key = item["key"] as? String, !key.contains("*") { return .success(key) }
-        }
-        switch await api("keys", body: ["name": name, "group_id": groupID]) {
-        case .success(let item):
-            guard let key = item["key"] as? String else { return .failure(Sub2API.Failure(message: "创建 Key 的响应无法解析")) }
-            return .success(key)
-        case .failure(let failure): return fail("创建 Key", failure)
-        }
-    }
+    /// Check keys are opened by the check service on the server (server/checks), in the caller's name, the same
+    /// way this app once did: a group `ciallo-<account id>` holding only that account, and a key in it.
 
     private func ownKeys() async -> [[String: Any]] {
         var all: [[String: Any]] = []
@@ -586,6 +606,16 @@ final class AdminStore {
     }
 
     // MARK: Writing
+
+    /// Pauses or resumes scheduling on the server: a paused account keeps its quota and history but gets no
+    /// new requests. Returns what went wrong, or nil.
+    func setSchedulable(_ account: ServerAccount, _ on: Bool) async -> String? {
+        if case .failure(let failure) = await api("admin/accounts/\(account.id)/schedulable", body: ["schedulable": on]) {
+            return (on ? "恢复调度失败：" : "暂停调度失败：") + failure.message
+        }
+        if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].schedulable = on }
+        return nil
+    }
 
     /// Deletes an upstream account from the server, with the group and key opened here to check it. Returns
     /// what went wrong, or nil.

@@ -98,6 +98,7 @@ final class CLICheckStore {
     // MARK: Checking
 
     var hasFingerprintEnv: Bool { FileManager.default.fileExists(atPath: CheckFiles.venvPython) }
+    private var installing = false
 
     func checkAll(_ kind: CheckKind) { enqueue(lines.map { Job(id: $0.id, kind: kind) }) }
     func check(_ line: CLILine, _ kind: CheckKind) { enqueue([Job(id: line.id, kind: kind)]) }
@@ -105,8 +106,16 @@ final class CLICheckStore {
     func now(_ line: CLILine, _ kind: CheckKind) -> Bool { current == Job(id: line.id, kind: kind) }
 
     private func enqueue(_ jobs: [Job]) {
+        // The fingerprint runs here, in its own Python environment: put in place the first time it is asked for.
         if jobs.contains(where: { $0.kind == .fingerprint }), !hasFingerprintEnv {
-            message = "还没有安装指纹检测环境，在「站点」账号右边的菜单里安装。"
+            guard !installing else { return }
+            installing = true
+            message = "正在本机安装指纹检测环境…"
+            Task {
+                let problem = await CheckFiles.installEnv()
+                installing = false
+                if let problem { message = "安装指纹检测环境失败：\(problem)" } else { enqueue(jobs) }
+            }
             return
         }
         let fresh = jobs.filter { $0 != current && !queue.contains($0) }
@@ -298,7 +307,7 @@ private struct UsageCheckPane: View {
                     HStack(spacing: 14) {
                         SiteLink(title: "全部检测", enabled: !lines.isEmpty) { store.checkAll(.ciallo) }
                             .help("对在用的线路做一次 Ciallo 检测")
-                        SiteLink(title: "全部指纹检测", enabled: !lines.isEmpty && store.hasFingerprintEnv) { store.checkAll(.fingerprint) }
+                        SiteLink(title: "全部指纹检测", enabled: !lines.isEmpty) { store.checkAll(.fingerprint) }
                     }
                 }
             }
@@ -379,9 +388,9 @@ private struct LinesSheet: View {
                           help: cialloNow ? "停止正在进行的检测" : "Ciallo 检测这条线路") {
                     cialloNow ? store.stop() : store.check(line, .ciallo)
                 }
-                RowButton(symbol: "touchid", mine: printNow, enabled: !busy && env,
+                RowButton(symbol: "touchid", mine: printNow, enabled: !busy,
                           help: printNow ? "停止正在进行的检测"
-                              : env ? "指纹检测这条线路" : "还没有安装指纹环境：在「站点」「账号」右边的菜单里安装") {
+                              : env ? "指纹检测这条线路" : "指纹检测这条线路（第一次会先在本机安装指纹环境）") {
                     printNow ? store.stop() : store.check(line, .fingerprint)
                 }
             }
