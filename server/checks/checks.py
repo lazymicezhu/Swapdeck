@@ -33,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -50,6 +51,11 @@ SCRIPT_FILES = ["ciallo.py", "fingerprint.py", "setup_fingerprint.sh", "codex_ci
 SEED_FILES = ["ciallo.config.json", "history.jsonl", "marks.json", "fingerprint.jsonl"]
 PREFIX = "ciallo-"                 # 检测用的分组和 Key 名：ciallo-<账号 ID>
 AUTH_TTL = 300                     # 管理员令牌验过一次，记这么久
+AUTH_ADMINS = 64                   # 最多记多少个管理员令牌
+AUTH_DENIED = 1024                 # 最多记多少个被拒的令牌（乱试的令牌挤不掉管理员的）
+AUTH_CHECKS = 4                    # 同时最多向 sub2api 验几个令牌
+AUTH_WAIT = 2.0                    # 等不到验证名额的秒数：过了就当暂时验不了
+TOKEN_MAX = 4096                   # 比这还长的不是登录令牌，不拿去问 sub2api
 EXIT_TTL = 30 * 60                 # 代理出口测过一次，记这么久（轮换代理会换国家）
 JOB_KEPT = 30 * 60                 # 跑完的检测留这么久，给晚来的来访者看
 PING_EVERY = 10                    # 事件流没新事件时每隔这么久发一条 ping，免得被当成断线
@@ -169,7 +175,7 @@ class Failure(Exception):
     pass
 
 
-def admin_call(path, token, method=None, body=None, query=None):
+def admin_call(path, token, method=None, body=None, query=None, timeout=60):
     url = f"{BASE}/api/v1/{path}" + ("?" + urllib.parse.urlencode(query) if query else "")
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method or ("POST" if data else "GET"))
@@ -179,7 +185,7 @@ def admin_call(path, token, method=None, body=None, query=None):
     if data is not None:
         request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             status, raw = response.status, response.read()
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read()
@@ -395,6 +401,7 @@ class Jobs:
         self.all = {}
         self.exits = exits
         self.setup = setup
+        self.fingerprint_turn = threading.Lock()      # 拿着它的那一个指纹检测在跑
 
     def get(self, job_id):
         with self.lock:
@@ -467,7 +474,26 @@ class Jobs:
             extra["CIALLO_EXITS"] = json.dumps(exits, ensure_ascii=False)
         if job.stopping:
             return 0, ""
-        process = subprocess.Popen(command(["--events"] + [str(configured[n]) for n in chosen], fingerprint),
+        args = ["--events"] + [str(configured[n]) for n in chosen]
+        if not fingerprint:
+            return self.launch(job, args, False, extra)
+        # 指纹检测一次只跑一个：一次的内存峰值有两百多 MB，同时跑几个会超过服务的内存上限。后来的排队等。
+        told = False
+        while not self.fingerprint_turn.acquire(timeout=1):
+            if job.stopping:
+                return 0, ""
+            if not told:
+                told = True
+                job.emit({"type": "note", "message": "服务器上有别的指纹检测在跑，这一次排在它后面。"})
+        try:
+            if job.stopping:
+                return 0, ""
+            return self.launch(job, args, True, extra)
+        finally:
+            self.fingerprint_turn.release()
+
+    def launch(self, job, args, fingerprint, extra):
+        process = subprocess.Popen(command(args, fingerprint),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=WORK, env=script_env(extra))
         job.process = process
         if job.stopping:
@@ -497,30 +523,61 @@ class Auth:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.known = {}
+        # 令牌的 sha256 → 记到什么时候。两张表各有上限，先记的先到期，满了就丢最早记的。
+        self.admins = OrderedDict()
+        self.denied = OrderedDict()
+        self.checks = threading.BoundedSemaphore(AUTH_CHECKS)
+
+    def cached(self, digest):
+        """记着的结论（True / False），没记或过期了是 None。"""
+        now = time.monotonic()
+        with self.lock:
+            for table, verdict in ((self.admins, True), (self.denied, False)):
+                until = table.get(digest)
+                if until is None:
+                    continue
+                if until > now:
+                    return verdict
+                del table[digest]
+        return None
+
+    def remember(self, digest, allowed):
+        table, other, limit = (self.admins, self.denied, AUTH_ADMINS) if allowed else (self.denied, self.admins, AUTH_DENIED)
+        with self.lock:
+            other.pop(digest, None)
+            table.pop(digest, None)
+            table[digest] = time.monotonic() + AUTH_TTL
+            while len(table) > limit:
+                table.popitem(last=False)
 
     def admin(self, header):
         """管理员的令牌，或 None。"""
         if not header or not header.startswith("Bearer "):
             return None
         token = header[7:].strip()
+        if not token or len(token) > TOKEN_MAX:
+            return None
         digest = hashlib.sha256(token.encode()).hexdigest()
-        now = time.monotonic()
-        with self.lock:
-            hit = self.known.get(digest)
-        if hit and hit[1] > now:
-            return token if hit[0] else None
+        known = self.cached(digest)
+        if known is not None:
+            return token if known else None
+        if not self.checks.acquire(timeout=AUTH_WAIT):
+            return None           # 验证的名额都占着（有人在乱试令牌）：这次不放行，也不记
         try:
-            me = admin_call("auth/me", token) or {}
-            allowed = me.get("role") == "admin"
-        except Failure as exc:
-            if str(exc).startswith("连不上"):
-                return None       # sub2api 暂时连不上：这次不放行，也不记
-            allowed = False
-        with self.lock:
-            self.known = {k: v for k, v in self.known.items() if v[1] > now}
-            self.known[digest] = (allowed, now + AUTH_TTL)
-        return token if allowed else None
+            known = self.cached(digest)     # 等名额的时候，别的请求可能已经验过这个令牌
+            if known is not None:
+                return token if known else None
+            try:
+                me = admin_call("auth/me", token, timeout=15) or {}
+                allowed = me.get("role") == "admin"
+            except Failure as exc:
+                if str(exc).startswith("连不上"):
+                    return None   # sub2api 暂时连不上：这次不放行，也不记
+                allowed = False
+            self.remember(digest, allowed)
+            return token if allowed else None
+        finally:
+            self.checks.release()
 
 
 def make_handler(jobs, setup, auth):
