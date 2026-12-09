@@ -16,9 +16,12 @@ server-usage-history.jsonl 一样的行（读数和上一条一样就不写）�
 接口（经 Caddy 挂在 https://api.lazymicezhu.com/swapdeck/ 下）：
   GET /health                  不用登录：记录器是否在正常读数
   GET /history?since=<ISO 时间>  要带 sub2api 管理员的登录令牌（Authorization: Bearer …）：
-                               since 之后的读数（不带 since 给最近 35 天），以及记录器的状态
+                               since 之后的读数（不带 since 给最近 7 天），以及记录器的状态
+
+历史文件一直留着、只往后加。内存里只放最近 7 天：要的比这更早时，从文件里读了给。
 """
 
+import bisect
 import hashlib
 import json
 import os
@@ -29,6 +32,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from array import array
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -42,9 +47,14 @@ LISTEN = os.environ.get("LISTEN", "127.0.0.1:8091")
 INTERVAL = float(os.environ.get("INTERVAL", "60"))
 
 HISTORY = os.path.join(DATA_DIR, "server-usage-history.jsonl")
-KEPT = timedelta(days=40)           # 内存里留多久，够切号要的 35 天
-SERVED = timedelta(days=35)         # 不带 since 时给多久
+KEPT = timedelta(days=7, hours=1)   # 内存里放多久（文件里一直留着）。多放 1 小时：手机时钟差一点时，要 7 天的不用去翻文件
+SERVED = timedelta(days=7)          # 不带 since 时给多久
 AUTH_TTL = 300                      # 一个登录令牌验过之后信它多久（秒）
+AUTH_ADMINS = 64                    # 最多记多少个管理员令牌
+AUTH_DENIED = 1024                  # 最多记多少个被拒的令牌（乱试的令牌挤不掉管理员的）
+AUTH_CHECKS = 4                     # 同时最多向 sub2api 验几个令牌
+AUTH_WAIT = 2.0                     # 等不到验证名额的秒数：过了就当暂时验不了
+TOKEN_MAX = 4096                    # 比这还长的不是登录令牌，不拿去问 sub2api
 
 
 def log(*parts):
@@ -204,8 +214,12 @@ class History:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.recent = []          # (时间, 那一行原样的 dict)，按时间先后
+        # 最近 KEPT 的读数，按时间先后。每条只留时间和已经编好的那行 JSON：留成 dict 一条要占 2KB 上下，
+        # 是这样留的五倍。
+        self.times = array("d")   # 每条的时间（epoch 秒）
+        self.lines = []           # 每条的 JSON（bytes，不带换行），和 times 一一对应
         self.last = {}            # 账号 id → 最近一条
+        self.floor = float("-inf")  # 这个时刻（epoch 秒）之后的读数内存里是全的，更早的只在文件里
         self._load()
 
     def _load(self):
@@ -215,6 +229,8 @@ class History:
         if not os.path.exists(self.path):
             return
         since = datetime.now(timezone.utc) - KEPT
+        self.floor = since.timestamp()
+        recent = []
         with open(self.path, encoding="utf-8") as f:
             for line in f:
                 try:
@@ -225,32 +241,71 @@ class History:
                     continue
                 self.last[account_id] = record
                 if at and at > since:
-                    self.recent.append((at, record))
-        self.recent.sort(key=lambda pair: pair[0])
-        log(f"读入历史 {len(self.recent)} 条（{len(self.last)} 个账号）")
+                    recent.append((at.timestamp(), json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()))
+        recent.sort(key=lambda pair: pair[0])
+        self.times = array("d", (stamp for stamp, _ in recent))
+        self.lines = [line for _, line in recent]
+        log(f"读入历史 {len(self.lines)} 条（{len(self.last)} 个账号）")
 
     def add(self, records):
         """写下和上一条不一样的读数，返回写了几条。"""
         fresh = [r for r in records if not (r["id"] in self.last and same(self.last[r["id"]], r))]
         if not fresh:
             return 0
-        lines = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for r in fresh)
+        lines = [json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode() for r in fresh]
         with self.lock:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(lines)
+            with open(self.path, "ab") as f:
+                f.write(b"".join(line + b"\n" for line in lines))
                 f.flush()
                 os.fsync(f.fileno())
-            for r in fresh:
+            for r, line in zip(fresh, lines):
                 self.last[r["id"]] = r
-                self.recent.append((parse_date(r["time"]), r))
-            cutoff = datetime.now(timezone.utc) - KEPT
-            if self.recent and self.recent[0][0] < cutoff:
-                self.recent = [pair for pair in self.recent if pair[0] >= cutoff]
+                stamp = parse_date(r["time"]).timestamp()
+                if not self.times or stamp >= self.times[-1]:
+                    self.times.append(stamp)
+                    self.lines.append(line)
+                else:                 # 系统时间往回调过：插到该在的位置，times 始终有序
+                    at = bisect.bisect_right(self.times, stamp)
+                    self.times.insert(at, stamp)
+                    self.lines.insert(at, line)
+            cutoff = (datetime.now(timezone.utc) - KEPT).timestamp()
+            old = bisect.bisect_left(self.times, cutoff)
+            if old:
+                del self.times[:old]
+                del self.lines[:old]
+                self.floor = max(self.floor, cutoff)
         return len(fresh)
 
     def since(self, after):
+        """after 之后的读数，每条是一行编好的 JSON（bytes）。内存里够不着那么早时是 None：改用 stored。"""
+        stamp = after.timestamp()
         with self.lock:
-            return [r for at, r in self.recent if at > after]
+            if stamp < self.floor:
+                return None
+            return self.lines[bisect.bisect_right(self.times, stamp):]
+
+    def extent(self):
+        """文件现在有多少字节。和写入用同一把锁，所以这之前都是完整的行。"""
+        with self.lock:
+            return os.path.getsize(self.path) if os.path.exists(self.path) else 0
+
+    def stored(self, after, upto):
+        """文件前 upto 字节里 after 之后的读数，按写下的先后一行一行给（bytes，不带换行）。不整个读进内存。"""
+        if not upto:
+            return
+        with open(self.path, "rb") as f:
+            for line in f:
+                upto -= len(line)
+                if upto < 0:
+                    return
+                try:
+                    record = json.loads(line)
+                    at = parse_date(record["time"])
+                    int(record["id"])
+                except Exception:
+                    continue
+                if at and at > after:
+                    yield line.rstrip(b"\r\n")
 
 
 # MARK: 状态
@@ -301,32 +356,65 @@ class Auth:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.known = {}
+        # 令牌的 sha256 → 记到什么时候。两张表各有上限，先记的先到期，满了就丢最早记的。
+        self.admins = OrderedDict()
+        self.denied = OrderedDict()
+        self.checks = threading.BoundedSemaphore(AUTH_CHECKS)
+
+    def cached(self, digest):
+        """记着的结论（True / False），没记或过期了是 None。"""
+        now = time.monotonic()
+        with self.lock:
+            for table, verdict in ((self.admins, True), (self.denied, False)):
+                until = table.get(digest)
+                if until is None:
+                    continue
+                if until > now:
+                    return verdict
+                del table[digest]
+        return None
+
+    def remember(self, digest, allowed):
+        table, other, limit = (self.admins, self.denied, AUTH_ADMINS) if allowed else (self.denied, self.admins, AUTH_DENIED)
+        with self.lock:
+            other.pop(digest, None)
+            table.pop(digest, None)
+            table[digest] = time.monotonic() + AUTH_TTL
+            while len(table) > limit:
+                table.popitem(last=False)
 
     def admin(self, header):
         if not header or not header.startswith("Bearer "):
             return False
         token = header[7:].strip()
+        if not token or len(token) > TOKEN_MAX:
+            return False
         digest = hashlib.sha256(token.encode()).hexdigest()
-        now = time.monotonic()
-        with self.lock:
-            hit = self.known.get(digest)
-            if hit and hit[1] > now:
-                return hit[0]
-        request = urllib.request.Request(BASE + "/api/v1/auth/me", headers={"Authorization": "Bearer " + token,
-                                                                           "Accept": "application/json"})
+        known = self.cached(digest)
+        if known is not None:
+            return known
+        if not self.checks.acquire(timeout=AUTH_WAIT):
+            return False          # 验证的名额都占着（有人在乱试令牌）：这次不放行，也不记
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                payload = json.load(response)
-            allowed = payload.get("code", 0) == 0 and (payload.get("data") or {}).get("role") == "admin"
-        except urllib.error.HTTPError:
-            allowed = False
-        except Exception:
-            return False          # sub2api 暂时连不上：这次不放行，也不记
-        with self.lock:
-            self.known = {k: v for k, v in self.known.items() if v[1] > now}
-            self.known[digest] = (allowed, now + AUTH_TTL)
-        return allowed
+            known = self.cached(digest)     # 等名额的时候，别的请求可能已经验过这个令牌
+            if known is not None:
+                return known
+            request = urllib.request.Request(BASE + "/api/v1/auth/me", headers={"Authorization": "Bearer " + token,
+                                                                               "Accept": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    payload = json.load(response)
+                allowed = payload.get("code", 0) == 0 and (payload.get("data") or {}).get("role") == "admin"
+            except urllib.error.HTTPError as e:
+                if e.code not in (401, 403):
+                    return False  # sub2api 自己出错（重启中的 502 之类）：这次不放行，也不记
+                allowed = False
+            except Exception:
+                return False      # sub2api 暂时连不上：这次不放行，也不记
+            self.remember(digest, allowed)
+            return allowed
+        finally:
+            self.checks.release()
 
 
 def make_handler(history, state, auth):
@@ -358,10 +446,43 @@ def make_handler(history, state, auth):
                     return self.reply(401, {"error": "需要 sub2api 管理员登录"})
                 query = parse_qs(url.query)
                 after = parse_date((query.get("since") or [""])[0]) or datetime.now(timezone.utc) - SERVED
-                body = state.snapshot()
-                body["records"] = history.since(after)
-                return self.reply(200, body)
+                lines = history.since(after)
+                if lines is not None:
+                    return self.reply_history(state.snapshot(), lambda: lines)
+                upto = history.extent()       # 要的比内存里的早：从文件里读
+                return self.reply_history(state.snapshot(), lambda: history.stored(after, upto))
             self.reply(404, {"error": "没有这个接口"})
+
+        def reply_history(self, snap, rows):
+            """状态加上 "records": [...]。rows() 每次给出同样的那些行（已经编好的 JSON）：先数一遍算出长度，
+            再一批一批直接写出去，不拼成一整块。"""
+            head = json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode()[:-1] + b',"records":['
+            tail = b"]}"
+            count = size = 0
+            for line in rows():
+                count += 1
+                size += len(line)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(head) + size + max(0, count - 1) + len(tail)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(head)
+            batch, written = [], False
+
+            def flush():
+                nonlocal written
+                if batch:
+                    self.wfile.write((b"," if written else b"") + b",".join(batch))
+                    written = True
+                    batch.clear()
+
+            for line in rows():
+                batch.append(line)
+                if len(batch) == 2000:
+                    flush()
+            flush()
+            self.wfile.write(tail)
 
     return Handler
 

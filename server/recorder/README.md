@@ -19,7 +19,7 @@
 | `/etc/systemd/system/swapdeck-recorder.service` | 服务定义 |
 | `/etc/swapdeck-recorder/sub2api-key` | 只读管理 key（600，仅 root） |
 | `/etc/swapdeck-recorder/seed.jsonl` | 第一次启动时的历史起点（Mac 当时的历史） |
-| `/var/lib/swapdeck-recorder/server-usage-history.jsonl` | 记录下来的历史 |
+| `/var/lib/swapdeck-recorder/server-usage-history.jsonl` | 记录下来的历史，一直留着、只往后加（内存里只放最近 7 天，要更早的时从这个文件里读） |
 | `/etc/caddy/Caddyfile` | 加了 `handle_path /swapdeck/*` → `127.0.0.1:8091`；改之前的备份在同目录 `Caddyfile.before-swapdeck-*` |
 
 ## 接口
