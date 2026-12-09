@@ -215,6 +215,17 @@ private final class ProxyConnection: NSObject, URLSessionDataDelegate, @unchecke
         let session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
         self.session = session
         session.dataTask(with: request).resume()
+        watchClient()
+    }
+
+    /// The request has been read in full, so nothing more is expected from Codex on this connection: it ending
+    /// (or failing) means Codex gave up on the answer, e.g. the turn was stopped. Closing cancels the request to
+    /// the relay, which would otherwise run on, and be billed, to the end of an answer nobody reads.
+    private func watchClient() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] _, _, complete, error in
+            guard let self, !self.closed else { return }
+            if complete || error != nil { self.close() } else { self.watchClient() }
+        }
     }
 
     private var sentHead = false
@@ -244,6 +255,7 @@ private final class ProxyConnection: NSObject, URLSessionDataDelegate, @unchecke
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         session.finishTasksAndInvalidate()
+        guard !closed else { return }   // cancelled by close(): Codex is gone, there is no one to answer
         self.session = nil
         if sentHead {
             connection.send(content: Data("0\r\n\r\n".utf8), completion: .contentProcessed { [weak self] _ in self?.close() })
@@ -255,7 +267,9 @@ private final class ProxyConnection: NSObject, URLSessionDataDelegate, @unchecke
     // MARK: Writing
 
     private func send(_ data: Data) {
-        connection.send(content: data, completion: .contentProcessed { _ in })
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.close() }   // Codex is no longer reading
+        })
     }
 
     private func respond(_ status: Int, _ message: String, extra: [String: String] = [:]) {
