@@ -394,8 +394,8 @@ final class AdminStore {
 
     static let databaseZone = TimeZone(identifier: "Asia/Hong_Kong") ?? .current
 
-    /// The server's users who used anything in the chosen days, with what they used. Users with nothing, and users
-    /// deleted on the server (their usage too), are left out. A read that ends after the days were switched is dropped.
+    /// The server's users who used anything in the chosen days, with what they used, users since deleted on the server
+    /// included. Users with nothing are left out. A read that ends after the days were switched is dropped.
     func loadUsers() async {
         guard signedIn else { return }
         let days = rankDays
@@ -403,32 +403,26 @@ final class AdminStore {
         let end = Date(), start = Calendar.current.date(byAdding: .day, value: -(days - 1), to: end) ?? end
         let range = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
                      URLQueryItem(name: "timezone", value: TimeZone.current.identifier)]
-        async let people = loadUserList()
-        async let rank = api("admin/dashboard/users-ranking", query: range + [URLQueryItem(name: "limit", value: "500")])
+        async let rank = api("admin/dashboard/users-ranking", query: range + [URLQueryItem(name: "limit", value: "50")])
         async let logs = api("admin/usage", query: [URLQueryItem(name: "page", value: "1"), URLQueryItem(name: "page_size", value: "40"),
                                                     URLQueryItem(name: "timezone", value: TimeZone.current.identifier)])
-        let users = await people, ranked = await rank
+        let ranked = await rank
         if days == rankDays {
-            switch (users, ranked) {
-            case (.success(let users), .success(let data)):
-                let used = Dictionary((data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
-                    Sub2API.int(row["user_id"]).map { ($0, row) }
-                }, uniquingKeysWith: { a, _ in a })
-                ranking = users.map { user in
-                    var user = user
-                    if let row = used[user.id] {
-                        user.cost = Sub2API.number(row["actual_cost"]) ?? 0
-                        user.requests = Sub2API.int(row["requests"]) ?? 0
-                        user.tokens = Sub2API.int(row["tokens"]) ?? 0
-                    }
-                    return user
+            switch ranked {
+            case .success(let data):
+                ranking = (data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
+                    guard let id = Sub2API.int(row["user_id"]) else { return nil }
+                    return ServerUserRank(id: id, email: row["email"] as? String ?? "", username: row["username"] as? String ?? "",
+                                          cost: Sub2API.number(row["actual_cost"]) ?? 0, requests: Sub2API.int(row["requests"]) ?? 0,
+                                          tokens: Sub2API.int(row["tokens"]) ?? 0)
                 }
                 .filter { $0.requests > 0 || $0.cost > 0 }
                 .sorted { ($0.cost, $0.requests, $1.display) > ($1.cost, $1.requests, $0.display) }
-                rankingCost = ranking.reduce(0) { $0 + $1.cost }
-                rankingRequests = ranking.reduce(0) { $0 + $1.requests }
+                // The server's totals cover every user, also any past the 50 the ranking returns.
+                rankingCost = Sub2API.number(data["total_actual_cost"]) ?? ranking.reduce(0) { $0 + $1.cost }
+                rankingRequests = Sub2API.int(data["total_requests"]) ?? ranking.reduce(0) { $0 + $1.requests }
                 usersNote = nil
-            case (.failure(let failure), _), (_, .failure(let failure)):
+            case .failure(let failure):
                 usersNote = "读取用户失败：\(failure.message)，下面是上次读到的。"
             }
         }
@@ -443,29 +437,6 @@ final class AdminStore {
                                      cost: Sub2API.number(row["actual_cost"]) ?? Sub2API.number(row["total_cost"]) ?? 0,
                                      durationMs: Sub2API.int(row["duration_ms"]))
             }
-        }
-    }
-
-    /// The server's users, page by page.
-    private func loadUserList() async -> Result<[ServerUserRank], Sub2API.Failure> {
-        var rows: [[String: Any]] = []
-        for page in 1...20 {
-            let query = [URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "page_size", value: "100")]
-            switch await api("admin/users", query: query) {
-            case .success(let data):
-                let items = Sub2API.list(data)
-                rows += items
-                if items.count < 100 { return .success(Self.users(rows)) }
-            case .failure(let failure): return .failure(failure)
-            }
-        }
-        return .success(Self.users(rows))
-    }
-
-    private static func users(_ rows: [[String: Any]]) -> [ServerUserRank] {
-        rows.compactMap { row in
-            guard let id = Sub2API.int(row["id"]) else { return nil }
-            return ServerUserRank(id: id, email: row["email"] as? String ?? "", username: row["username"] as? String ?? "", cost: 0, requests: 0, tokens: 0)
         }
     }
 
