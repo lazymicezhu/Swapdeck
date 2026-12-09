@@ -506,7 +506,39 @@ enum ClaudeTokenUsage {
     }
     /// Like Codex's: a day's dollars are fixed at the price they were read at; a model priced later is filled in
     /// from `pending`, with no rescan.
-    struct Cache: Codable { var version = 1; var files: [String: FileProgress] = [:] }
+    struct Cache: Codable {
+        var version = 1
+        var files: [String: FileProgress] = [:]
+        /// Every message counted so far, in any file (`seenKey`, 8 bytes each): a resumed or forked session starts
+        /// with a copy of the messages before it, which would otherwise be counted once per file. nil in a cache
+        /// written before messages were matched across files.
+        var seen: Data?
+    }
+
+    /// FNV-1a of the message id and request id: the same from one run to the next, unlike `Hasher`.
+    private static func seenKey(_ id: String, _ request: String?) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in id.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        hash = hash &* 0x100_0000_01b3
+        for byte in (request ?? "").utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        return hash
+    }
+
+    private static func unpack(_ data: Data) -> Set<UInt64> {
+        var keys = Set<UInt64>(minimumCapacity: data.count / 8)
+        data.withUnsafeBytes { raw in
+            for offset in stride(from: 0, to: raw.count - raw.count % 8, by: 8) {
+                keys.insert(UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self)))
+            }
+        }
+        return keys
+    }
+
+    private static func pack(_ keys: Set<UInt64>) -> Data {
+        var data = Data(capacity: keys.count * 8)
+        for key in keys { withUnsafeBytes(of: key.littleEndian) { data.append(contentsOf: $0) } }
+        return data
+    }
 
     private static func pricePending(_ p: inout FileProgress) {
         guard var pending = p.pending else { return }
@@ -528,17 +560,30 @@ enum ClaudeTokenUsage {
     static func scan() -> ModelDays {
         var cache = Disk.read(Cache.self, "claude-usage-v1.json") ?? Cache()
         var result: ModelDays = [:]
-        if let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+        var seen = cache.seen.map(unpack) ?? []
+        if cache.seen == nil {
+            // Counted file by file until now: read the sessions still on disk again, this time matching messages
+            // across files. Sessions Claude Code has deleted keep the totals they had.
+            for path in cache.files.keys where FileManager.default.fileExists(atPath: path) { cache.files[path] = nil }
+        }
+        var sessions: [(url: URL, size: Int, created: Date)] = []
+        if let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.creationDateKey, .fileSizeKey],
                                                        options: [], errorHandler: { _, _ in true }) {
             for case let url as URL in walker where url.pathExtension == "jsonl" {
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                var progress = cache.files[url.path] ?? FileProgress()
-                if size < progress.offset { progress = FileProgress() }
-                if size > progress.offset { read(url.path, into: &progress) }
-                progress.size = size
-                cache.files[url.path] = progress
+                let values = try? url.resourceValues(forKeys: [.creationDateKey, .fileSizeKey])
+                sessions.append((url, values?.fileSize ?? 0, values?.creationDate ?? .distantPast))
             }
         }
+        // Oldest first, so a message is counted in the session it was written in, not in a later copy.
+        sessions.sort { ($0.created, $0.url.path) < ($1.created, $1.url.path) }
+        for (url, size, _) in sessions {
+            var progress = cache.files[url.path] ?? FileProgress()
+            if size < progress.offset { progress = FileProgress() }
+            if size > progress.offset { read(url.path, into: &progress, seen: &seen) }
+            progress.size = size
+            cache.files[url.path] = progress
+        }
+        cache.seen = pack(seen)
         for key in cache.files.keys where cache.files[key]?.pending != nil { pricePending(&cache.files[key]!) }
         // Claude Code deletes sessions after 30 days; what they used stays here, so 用量's 全部 keeps those days.
         for progress in cache.files.values {
@@ -550,7 +595,7 @@ enum ClaudeTokenUsage {
         return result
     }
 
-    private static func read(_ path: String, into p: inout FileProgress) {
+    private static func read(_ path: String, into p: inout FileProgress, seen: inout Set<UInt64>) {
         guard let handle = FileHandle(forReadingAtPath: path) else { return }
         defer { try? handle.close() }
         try? handle.seek(toOffset: UInt64(p.offset))
@@ -570,6 +615,13 @@ enum ClaudeTokenUsage {
                   let model = message["model"] as? String, model != "<synthetic>",
                   let stamp = object["timestamp"] as? String,
                   let when = iso.date(from: stamp) ?? plain.date(from: stamp) else { continue }
+            let id = (message["id"] as? String) ?? (object["uuid"] as? String)
+            // A message is written as several lines running, each with its usage so far: a later line replaces the
+            // one before. Met anywhere else, here or in another file, the message was counted already.
+            if let id, id != p.lastID, !seen.insert(seenKey(id, object["requestId"] as? String)).inserted {
+                p.lastID = nil
+                continue
+            }
             func n(_ key: String) -> Double { (usage[key] as? NSNumber)?.doubleValue ?? 0 }
             let write = n("cache_creation_input_tokens")
             let hour = ((usage["cache_creation"] as? [String: Any])?["ephemeral_1h_input_tokens"] as? NSNumber)?.doubleValue ?? 0
@@ -578,7 +630,6 @@ enum ClaudeTokenUsage {
             let r = rates(model)
             if let r { tokens.usd = raw.usd(r) }
             let day = UsageStore.dayKey(when)
-            let id = (message["id"] as? String) ?? (object["uuid"] as? String)
             // Same message as the line before: take back what that line added.
             if let id, id == p.lastID, let last = p.last, let lastDay = p.lastDay, let lastModel = p.lastModel {
                 p.models[lastDay, default: [:]][lastModel, default: TokenDay()] = (p.models[lastDay]?[lastModel] ?? TokenDay()) - last
