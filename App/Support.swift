@@ -57,11 +57,23 @@ enum Secrets {
         guard chmod(directory.path, 0o700) == 0 else { throw Failure.fileAccess }
     }
 
+    /// Only a file that is not there counts as empty. One that is there but cannot be read is an error, and one
+    /// that cannot be decoded is first moved aside under another name: taking either for empty would let the
+    /// next save replace every stored key with just the one being saved.
     private static func load() throws -> Record {
         if let cached { return cached }
         try prepare()
-        guard let data = try? Data(contentsOf: file) else { cached = Record(); return cached! }
-        let record = (try? JSONDecoder().decode(Record.self, from: data)) ?? Record()
+        let data: Data
+        do { data = try Data(contentsOf: file) } catch {
+            var info = stat()
+            guard lstat(file.path, &info) != 0, errno == ENOENT else { throw Failure.fileAccess }
+            cached = Record(); return cached!
+        }
+        guard let record = try? JSONDecoder().decode(Record.self, from: data) else {
+            let aside = directory.appendingPathComponent("credentials.damaged-\(Int(Date().timeIntervalSince1970)).json")
+            guard rename(file.path, aside.path) == 0 else { throw Failure.fileAccess }
+            cached = Record(); return cached!
+        }
         cached = record
         return record
     }
