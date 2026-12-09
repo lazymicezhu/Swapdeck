@@ -1,0 +1,41 @@
+[Unit]
+Description=Swapdeck 额度记录器（每分钟记录 sub2api 上游账号额度，和 sub2api 分开运行）
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /opt/swapdeck-recorder/recorder.py
+Environment=SUB2API_BASE=http://127.0.0.1:8080
+Environment=LISTEN=127.0.0.1:8091
+Environment=INTERVAL=60
+Environment=PYTHONUNBUFFERED=1
+# 只读管理 key 和第一次启动用的历史起点，只有这个服务读得到
+LoadCredential=sub2api-key:/etc/swapdeck-recorder/sub2api-key
+LoadCredential=seed.jsonl:/etc/swapdeck-recorder/seed.jsonl
+StateDirectory=swapdeck-recorder
+Restart=always
+RestartSec=10
+
+# 资源上限：就算出问题也抢不到 sub2api 的资源
+MemoryMax=128M
+CPUQuota=20%
+Nice=10
+TasksMax=32
+
+# 隔离
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

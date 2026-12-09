@@ -1,0 +1,47 @@
+[Unit]
+Description=Swapdeck 检测服务（在服务器上跑 Ciallo 和指纹检测，和 sub2api 分开运行）
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /opt/swapdeck-checks/checks.py
+Environment=SUB2API_BASE=http://127.0.0.1:8080
+Environment=LISTEN=127.0.0.1:8092
+Environment=SCRIPTS_DIR=/opt/swapdeck-checks/ciallo
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# 第一次启动时搬进来的 Mac 数据（检测 Key、历史、标记、指纹记录），只有这个服务读得到
+LoadCredential=seed-ciallo.config.json:/etc/swapdeck-checks/seed/ciallo.config.json
+LoadCredential=seed-history.jsonl:/etc/swapdeck-checks/seed/history.jsonl
+LoadCredential=seed-marks.json:/etc/swapdeck-checks/seed/marks.json
+LoadCredential=seed-fingerprint.jsonl:/etc/swapdeck-checks/seed/fingerprint.jsonl
+StateDirectory=swapdeck-checks
+UMask=0077
+Restart=always
+RestartSec=10
+# 停服务时让正在跑的检测脚本一起结束
+KillMode=control-group
+
+# 资源上限：就算出问题也抢不到 sub2api 的资源
+MemoryMax=512M
+CPUQuota=50%
+Nice=10
+TasksMax=128
+
+# 隔离
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
