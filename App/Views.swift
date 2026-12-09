@@ -118,7 +118,11 @@ struct SwitcherView: View {
         HStack(spacing: 0) {
             ForEach(SwitcherTab.shown) { item in
                 let on = item.rawValue == tab
-                Button { withAnimation(.snappy(duration: 0.22)) { tab = item.rawValue } } label: {
+                Button {
+                    // 站点 clicked again folds its open replies away.
+                    if on, item == .site { selection.foldTick += 1 }
+                    withAnimation(.snappy(duration: 0.22)) { tab = item.rawValue }
+                } label: {
                     RailIcon(tab: item).frame(width: 15, height: 15)
                         .foregroundStyle(on ? Palette.inkText : Color.secondary)
                         .frame(width: 38, height: 32)

@@ -41,6 +41,8 @@ final class SiteSelection {
     var pending: Int?
     /// The main window is widened and showing 详情.
     var expanded = false
+    /// Goes up each time the 站点 tab is clicked while already shown: the page folds its open rows away.
+    var foldTick = 0
 }
 
 struct SiteDetailView: View {

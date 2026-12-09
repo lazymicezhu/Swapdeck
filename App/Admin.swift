@@ -37,6 +37,8 @@ struct ServerAccount: Identifiable, Hashable {
     var rateLimitReset: Date?
     var lastUsed: Date?
     var groupIDs: [Int]
+    /// Both the 5-hour and the 7-day auto-pause are switched off on the server.
+    var autoPauseOff = false
     /// The proxy its requests go out through; nil goes out from the server's own address.
     var proxyID: Int?
     var fiveHour: ServerWindow?
@@ -263,6 +265,7 @@ final class AdminStore {
             async let d: Void = loadGroups()
             async let e: Void = loadHourlyCost()
             _ = await (a, b, c, d, e)
+            await pauseOffOutside()
             // After the others, so a renewed token is the one it goes with.
             await loadHistory()
         } while again && signedIn
@@ -472,6 +475,7 @@ final class AdminStore {
     private static func account(_ row: [String: Any]) -> ServerAccount? {
         guard let id = Sub2API.int(row["id"]) else { return nil }
         let credentials = row["credentials"] as? [String: Any] ?? [:]
+        let extra = row["extra"] as? [String: Any] ?? [:]
         func text(_ value: Any?) -> String? { (value as? String).flatMap { $0.isEmpty ? nil : $0 } }
         return ServerAccount(
             id: id, name: row["name"] as? String ?? "#\(id)", platform: row["platform"] as? String ?? "", type: row["type"] as? String ?? "",
@@ -480,7 +484,9 @@ final class AdminStore {
             planType: text(credentials["plan_type"]) ?? text(row["parent_plan_type"]),
             subscriptionExpires: date(credentials["subscription_expires_at"]) ?? date(row["parent_subscription_expires_at"]),
             expiresAt: date(row["expires_at"]), rateLimitReset: date(row["rate_limit_reset_at"]), lastUsed: date(row["last_used_at"]),
-            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int), proxyID: Sub2API.int(row["proxy_id"]),
+            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int),
+            autoPauseOff: extra["auto_pause_5h_disabled"] as? Bool == true && extra["auto_pause_7d_disabled"] as? Bool == true,
+            proxyID: Sub2API.int(row["proxy_id"]),
             createdAt: date(row["created_at"]))
     }
 
@@ -607,13 +613,53 @@ final class AdminStore {
 
     // MARK: Writing
 
-    /// Pauses or resumes scheduling on the server: a paused account keeps its quota and history but gets no
-    /// new requests. Returns what went wrong, or nil.
-    func setSchedulable(_ account: ServerAccount, _ on: Bool) async -> String? {
-        if case .failure(let failure) = await api("admin/accounts/\(account.id)/schedulable", body: ["schedulable": on]) {
-            return (on ? "恢复调度失败：" : "暂停调度失败：") + failure.message
+    /// Accounts tried once this run by `pauseOffOutside`, so a write the server ignores is not sent every minute.
+    private var pauseOffTried: Set<Int> = []
+
+    /// 暂停接单 means out of the ChatGPT group with auto-pause off: an OpenAI account found outside the group with
+    /// auto-pause still on (taken out by hand on the server, say) gets it switched off.
+    private func pauseOffOutside() async {
+        guard let group = chatGPTGroupID else { return }
+        for account in accounts where account.platform == "openai" && !account.groupIDs.contains(group) && !account.autoPauseOff
+            && !pauseOffTried.contains(account.id) {
+            pauseOffTried.insert(account.id)
+            let body: [String: Any] = ["account_ids": [account.id], "extra": ["auto_pause_5h_disabled": true, "auto_pause_7d_disabled": true]]
+            switch await api("admin/accounts/bulk-update", body: body) {
+            case .success(let data) where Sub2API.int(data["failed"]) ?? 0 == 0:
+                if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].autoPauseOff = true }
+            case .success:
+                message = "关掉「\(account.label)」的自动暂停失败"
+            case .failure(let failure):
+                message = "关掉「\(account.label)」的自动暂停失败：\(failure.message)"
+            }
         }
-        if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].schedulable = on }
+    }
+
+    /// Takes an account out of the ChatGPT group, or puts it back. Out of it, users' requests no longer reach it, and
+    /// its 5-hour and 7-day auto-pause is switched off so it can be checked whatever its usage; back in, the
+    /// auto-pause is on again with the thresholds it had. Bulk update is used because it merges `extra` key by key
+    /// rather than replacing it. Returns what went wrong, or nil.
+    func setInChatGPT(_ account: ServerAccount, _ on: Bool) async -> String? {
+        let verb = on ? "放回 ChatGPT 分组失败：" : "移出 ChatGPT 分组失败："
+        guard let group = chatGPTGroupID else { return verb + "服务器上没有 ChatGPT 分组" }
+        var ids = account.groupIDs.filter { $0 != group }
+        if on { ids.append(group) }
+        let body: [String: Any] = [
+            "account_ids": [account.id],
+            "group_ids": ids,
+            "extra": ["auto_pause_5h_disabled": !on, "auto_pause_7d_disabled": !on],
+        ]
+        switch await api("admin/accounts/bulk-update", body: body) {
+        case .failure(let failure):
+            return verb + failure.message
+        case .success(let data):
+            if Sub2API.int(data["failed"]) ?? 0 > 0 {
+                let reason = (data["results"] as? [[String: Any]])?.compactMap { $0["error"] as? String }.first
+                return verb + (reason ?? "服务器没有改成")
+            }
+        }
+        if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].groupIDs = ids; accounts[i].autoPauseOff = !on }
+        pauseOffTried.remove(account.id)
         return nil
     }
 

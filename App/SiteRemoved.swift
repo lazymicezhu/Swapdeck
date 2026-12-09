@@ -68,6 +68,23 @@ extension SiteAccount {
     }
 }
 
+/// A heading inside the 站点 list, 接单中 · N or 暂停接单 · N, set like 已移除's but without folding.
+struct SectionHeading: View {
+    let title: String
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title).fontWeight(.semibold).foregroundStyle(.secondary)
+            Text("· \(count)").foregroundStyle(.tertiary)
+            Spacer(minLength: 8)
+        }
+        .font(.system(size: 11)).monospacedDigit()
+        .padding(.horizontal, 14).padding(.top, 13).padding(.bottom, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 /// The foot of the 站点 list: a heading 已移除 · N, folded at first, and the gone accounts under it, a step fainter.
 struct RemovedGroup: View {
     let accounts: [SiteAccount]

@@ -33,6 +33,7 @@ struct SitePage: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: collapse)
         .siteManagement(signingIn: $signingIn, confirmCleanup: $confirmCleanup)
+        .onChange(of: selection.foldTick) { _, _ in collapse() }
         .onChange(of: checks.live) { old, new in
             guard !runner.quiet else { return }
             for (name, now) in new where !opened.contains(name) {
@@ -72,18 +73,30 @@ struct SitePage: View {
         .padding(.horizontal, 2)
     }
 
+    /// Split by the ChatGPT group once it is known: 接单中 first, then 暂停接单 (taken out of it), then 已移除.
+    /// Before that — signed out, or no such group — one list without headings.
     private func list(_ all: [SiteAccount], _ removed: [SiteAccount]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let grouped = admin.signedIn && admin.chatGPTGroupID != nil
+        let serving = grouped ? all.filter { $0.inService != false } : all
+        let paused = grouped ? all.filter { $0.inService == false } : []
+        return VStack(alignment: .leading, spacing: 0) {
             SiteSheet {
-                ForEach(Array(all.enumerated()), id: \.element.id) { index, account in
-                    if index > 0 { Hairline() }
-                    AccountRow(account: account, open: opened.contains(account.name) || pinned == index,
-                               toggle: { toggle(account.name) }, collapse: collapse, marked: { settle(account.name) })
-                        .background(selection.expanded && selection.account == account.name ? Color.primary.opacity(0.05) : Color.clear)
-                        .contextMenu { SiteAccountMenu(account: account) }
+                if grouped { SectionHeading(title: "接单中", count: serving.count) }
+                ForEach(Array(serving.enumerated()), id: \.element.id) { index, account in
+                    if index > 0 || grouped { Hairline() }
+                    row(account, pin: pinned == index)
+                }
+                if grouped && !paused.isEmpty {
+                    Hairline()
+                    SectionHeading(title: "暂停接单", count: paused.count)
+                        .help("已移出 ChatGPT 分组：不接用户的请求，5 小时和周用量的自动暂停已关掉")
+                    ForEach(paused) { account in
+                        Hairline()
+                        row(account, pin: false)
+                    }
                 }
                 if !removed.isEmpty {
-                    if !all.isEmpty { Hairline() }
+                    if !all.isEmpty || grouped { Hairline() }
                     RemovedGroup(accounts: removed)
                 }
             }
@@ -92,6 +105,13 @@ struct SitePage: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 2).padding(.top, 8)
             }
         }
+    }
+
+    private func row(_ account: SiteAccount, pin: Bool) -> some View {
+        AccountRow(account: account, open: opened.contains(account.name) || pin,
+                   toggle: { toggle(account.name) }, collapse: collapse, marked: { settle(account.name) })
+            .background(selection.expanded && selection.account == account.name ? Color.primary.opacity(0.05) : Color.clear)
+            .contextMenu { SiteAccountMenu(account: account) }
     }
 
     /// With 详情 open a row picks what it shows (the same row again: back to 概览); otherwise it opens its last
@@ -261,33 +281,22 @@ struct SiteManageMenu: View {
     }
 }
 
-/// A row's right-click menu, the same in both windows.
+/// A row's right-click menu, the same in both windows: in or out of the ChatGPT group, and deleting.
 struct SiteAccountMenu: View {
     let account: SiteAccount
-    private var checks = CheckStore.shared
 
     init(account: SiteAccount) { self.account = account }
 
     var body: some View {
-        Button("Ciallo 检测") { SiteRunner.shared.begin(account, .ciallo) }.disabled(!account.checkable)
-        Button("指纹检测") { SiteRunner.shared.begin(account, .fingerprint) }.disabled(!account.checkable || !checks.hasFingerprintEnv)
-        Button("看详情") { SiteWindow.shared.show(account.name) }
-        Divider()
-        Button("拷贝名称") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(account.name, forType: .string)
-        }
-        if account.key != nil {
-            Button("移除本地 Key", role: .destructive) { Task { await checks.removeKey(account.name) } }
-        }
         if let server = account.server, AdminStore.shared.signedIn {
-            Divider()
-            Button(server.schedulable ? "暂停调度" : "恢复调度") {
-                Task {
-                    if let error = await AdminStore.shared.setSchedulable(server, !server.schedulable) { AdminStore.shared.message = error }
+            if let serving = account.inService {
+                Button(serving ? "移出 ChatGPT 分组" : "放回 ChatGPT 分组") {
+                    Task {
+                        if let error = await AdminStore.shared.setInChatGPT(server, !serving) { AdminStore.shared.message = error }
+                    }
                 }
+                .help(serving ? "不再接用户的请求，并关掉 5 小时和周用量的自动暂停，方便检测" : "重新接用户的请求，自动暂停恢复原来的阈值")
             }
-            .help(server.schedulable ? "暂停后不再给这个账号分配新请求，额度和记录不变" : "重新给这个账号分配请求")
             Button("从服务器删除…", role: .destructive) { confirmDelete() }
         }
     }
