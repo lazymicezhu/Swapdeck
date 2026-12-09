@@ -265,7 +265,6 @@ final class AdminStore {
             async let d: Void = loadGroups()
             async let e: Void = loadHourlyCost()
             _ = await (a, b, c, d, e)
-            await pauseOffOutside()
             // After the others, so a renewed token is the one it goes with.
             await loadHistory()
         } while again && signedIn
@@ -584,32 +583,11 @@ final class AdminStore {
 
     // MARK: Writing
 
-    /// Accounts tried once this run by `pauseOffOutside`, so a write the server ignores is not sent every minute.
-    private var pauseOffTried: Set<Int> = []
-
-    /// 暂停接单 means out of the ChatGPT group with auto-pause off: an OpenAI account found outside the group with
-    /// auto-pause still on (taken out by hand on the server, say) gets it switched off.
-    private func pauseOffOutside() async {
-        guard let group = chatGPTGroupID else { return }
-        for account in accounts where account.platform == "openai" && !account.groupIDs.contains(group) && !account.autoPauseOff
-            && !pauseOffTried.contains(account.id) {
-            pauseOffTried.insert(account.id)
-            let body: [String: Any] = ["account_ids": [account.id], "extra": ["auto_pause_5h_disabled": true, "auto_pause_7d_disabled": true]]
-            switch await api("admin/accounts/bulk-update", body: body) {
-            case .success(let data) where Sub2API.int(data["failed"]) ?? 0 == 0:
-                if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].autoPauseOff = true }
-            case .success:
-                message = "关掉「\(account.label)」的自动暂停失败"
-            case .failure(let failure):
-                message = "关掉「\(account.label)」的自动暂停失败：\(failure.message)"
-            }
-        }
-    }
-
     /// Takes an account out of the ChatGPT group, or puts it back. Out of it, users' requests no longer reach it, and
     /// its 5-hour and 7-day auto-pause is switched off so it can be checked whatever its usage; back in, the
-    /// auto-pause is on again with the thresholds it had. Bulk update is used because it merges `extra` key by key
-    /// rather than replacing it. Returns what went wrong, or nil.
+    /// auto-pause is on again with the thresholds it had. The auto-pause is only ever changed here, by this click:
+    /// an account that is outside the group for another reason keeps the setting it has. Bulk update is used because
+    /// it merges `extra` key by key rather than replacing it. Returns what went wrong, or nil.
     func setInChatGPT(_ account: ServerAccount, _ on: Bool) async -> String? {
         let verb = on ? "放回 ChatGPT 分组失败：" : "移出 ChatGPT 分组失败："
         guard let group = chatGPTGroupID else { return verb + "服务器上没有 ChatGPT 分组" }
@@ -630,7 +608,6 @@ final class AdminStore {
             }
         }
         if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].groupIDs = ids; accounts[i].autoPauseOff = !on }
-        pauseOffTried.remove(account.id)
         return nil
     }
 
