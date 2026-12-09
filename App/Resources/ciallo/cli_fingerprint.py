@@ -77,7 +77,9 @@ def claude_prepare(target, home):
 
 def claude_ask(target, prompt, env, work):
     cfg = target["claude"]
-    cmd = [cfg["bin"], "-p", prompt, "--output-format", "json", "--tools", "", "--no-session-persistence",
+    # 不能用 --tools "" 之类精简工具：有的中转只认带完整默认工具集的请求，少了就 403「仅允许官方 Claude Code 客户端」。
+    # 工具照常带上，在空的临时目录里以 -p 跑，要权限的工具（Bash、Write…）会被自动拒绝；真调了工具就提醒。
+    cmd = [cfg["bin"], "-p", prompt, "--output-format", "json", "--no-session-persistence",
            "--strict-mcp-config", "--disable-slash-commands", "--model", cfg.get("model") or "opus"]
     r = subprocess.run(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        timeout=QUESTION_TIMEOUT)
@@ -90,7 +92,9 @@ def claude_ask(target, prompt, env, work):
     usage = out.get("modelUsage") or {}
     # 用得最多的那个模型就是这道题实际请求的（可能还有零星的小模型调用）
     model = max(usage, key=lambda m: (usage[m] or {}).get("outputTokens", 0)) if usage else None
-    return out.get("result") or "", model, None
+    turns = out.get("num_turns") or 1
+    warning = f"Claude Code 答题时调了工具（{turns} 轮）" if turns > 1 else None
+    return out.get("result") or "", model, warning
 
 
 # MARK: Codex
