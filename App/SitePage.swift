@@ -79,31 +79,33 @@ struct SitePage: View {
         let grouped = admin.signedIn && admin.chatGPTGroupID != nil
         let serving = grouped ? all.filter { $0.inService != false } : all
         let paused = grouped ? all.filter { $0.inService == false } : []
-        return VStack(alignment: .leading, spacing: 0) {
-            SiteSheet {
-                if grouped { SectionHeading(title: "接单中", count: serving.count) }
-                ForEach(Array(serving.enumerated()), id: \.element.id) { index, account in
-                    if index > 0 || grouped { Hairline() }
-                    row(account, pin: pinned == index)
+        return VStack(alignment: .leading, spacing: 18) {
+            if grouped {
+                FoldSection(title: "接单中", count: serving.count, key: "site.serving.open", initially: true,
+                            help: "在 ChatGPT 分组里、接用户请求的账号") {
+                    rows(serving, pins: true)
                 }
-                if grouped && !paused.isEmpty {
-                    Hairline()
-                    SectionHeading(title: "暂停接单", count: paused.count)
-                        .help("已移出 ChatGPT 分组：不接用户的请求，5 小时和周用量的自动暂停已关掉")
-                    ForEach(paused) { account in
-                        Hairline()
-                        row(account, pin: false)
+                if !paused.isEmpty {
+                    FoldSection(title: "暂停接单", count: paused.count, key: "site.paused.open", initially: true,
+                                help: "已移出 ChatGPT 分组：不接用户的请求，5 小时和周用量的自动暂停已关掉") {
+                        rows(paused, pins: false)
                     }
                 }
-                if !removed.isEmpty {
-                    if !all.isEmpty || grouped { Hairline() }
-                    RemovedGroup(accounts: removed)
-                }
+            } else if !serving.isEmpty {
+                SiteSheet { rows(serving, pins: true) }
             }
+            if !removed.isEmpty { RemovedGroup(accounts: removed) }
             if !admin.signedIn {
                 Text(admin.checking ? "正在连接服务器…" : "还没有连接服务器：这里只有本机留着检测 Key 的账号。")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 2).padding(.top, 8)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 2).padding(.top, -10)
             }
+        }
+    }
+
+    @ViewBuilder private func rows(_ accounts: [SiteAccount], pins: Bool) -> some View {
+        ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
+            if index > 0 { Hairline() }
+            row(account, pin: pins && pinned == index)
         }
     }
 

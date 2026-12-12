@@ -68,58 +68,63 @@ extension SiteAccount {
     }
 }
 
-/// A heading inside the 站点 list, 接单中 · N or 暂停接单 · N, set like 已移除's but without folding.
-struct SectionHeading: View {
+/// One part of the 站点 list: a heading on the window's grey — an arrow, the name, how many — and its rows on a
+/// sheet of their own under it, which the heading folds away. Whether it is open is kept under `key`.
+struct FoldSection<Rows: View>: View {
     let title: String
     let count: Int
+    var note: String? = nil
+    let help: String
+    @AppStorage private var open: Bool
+    @ViewBuilder let rows: Rows
 
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(title).fontWeight(.semibold).foregroundStyle(.secondary)
-            Text("· \(count)").foregroundStyle(.tertiary)
-            Spacer(minLength: 8)
-        }
-        .font(.system(size: 11)).monospacedDigit()
-        .padding(.horizontal, 14).padding(.top, 13).padding(.bottom, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    init(title: String, count: Int, note: String? = nil, key: String, initially: Bool, help: String, @ViewBuilder rows: () -> Rows) {
+        self.title = title; self.count = count; self.note = note; self.help = help
+        _open = AppStorage(wrappedValue: initially, key)
+        self.rows = rows()
     }
-}
-
-/// The foot of the 站点 list: a heading 已移除 · N, folded at first, and the gone accounts under it, a step fainter.
-struct RemovedGroup: View {
-    let accounts: [SiteAccount]
-    @AppStorage("site.removed.open") private var open = false
-    private var selection = SiteSelection.shared
-
-    init(accounts: [SiteAccount]) { self.accounts = accounts }
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
                 withAnimation(.snappy(duration: 0.22)) { open.toggle() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).foregroundStyle(.tertiary)
                         .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 10)
-                    Text("已移除").fontWeight(.semibold).foregroundStyle(.secondary)
-                    Text("· \(accounts.count)").foregroundStyle(.tertiary)
+                    Text(title).fontWeight(.semibold).foregroundStyle(.secondary)
+                    Text("· \(count)").foregroundStyle(.tertiary)
                     Spacer(minLength: 8)
-                    if open { Text("只看记录").foregroundStyle(.tertiary) }
+                    if open, let note { Text(note).foregroundStyle(.tertiary) }
                 }
                 .font(.system(size: 11)).monospacedDigit()
-                .padding(.leading, 14).padding(.trailing, 14).padding(.top, 13).padding(.bottom, open ? 8 : 13)
+                .padding(.horizontal, 2).padding(.bottom, open ? 7 : 0)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(open ? "收起已移除的账号" : "服务器上已经没有、本机还留着记录的账号")
+            .help(open ? "收起\(title)" : help)
             if open {
-                ForEach(accounts) { account in
-                    Hairline()
-                    RemovedRow(account: account)
-                        .background(selection.expanded && selection.account == account.name ? Color.primary.opacity(0.05) : Color.clear)
-                        .contextMenu { RemovedMenu(account: account) }
-                }
-                .transition(.opacity)
+                SiteSheet { rows }.transition(.opacity)
+            }
+        }
+    }
+}
+
+/// The foot of the 站点 list: 已移除 · N, folded at first, the gone accounts under it a step fainter.
+struct RemovedGroup: View {
+    let accounts: [SiteAccount]
+    private var selection = SiteSelection.shared
+
+    init(accounts: [SiteAccount]) { self.accounts = accounts }
+
+    var body: some View {
+        FoldSection(title: "已移除", count: accounts.count, note: "只看记录", key: "site.removed.open", initially: false,
+                    help: "服务器上已经没有、本机还留着记录的账号") {
+            ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
+                if index > 0 { Hairline() }
+                RemovedRow(account: account)
+                    .background(selection.expanded && selection.account == account.name ? Color.primary.opacity(0.05) : Color.clear)
+                    .contextMenu { RemovedMenu(account: account) }
             }
         }
     }
