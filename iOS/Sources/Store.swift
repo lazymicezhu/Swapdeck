@@ -1,31 +1,55 @@
 import Foundation
 import Observation
 
-struct QuotaWindow: Hashable {
-    var pct: Double
-    var reset: Date?
+/// The site owner's view of the Lazymice relay (sub2api's /api/v1/admin), the same reads and writes as the Mac
+/// app's AdminStore: server load, every upstream account's quota windows and subscription, who used what.
+struct ServerWindow: Hashable {
+    var utilization: Double
+    var resetsAt: Date?
+    var requests: Int
+    var tokens: Int
+    var cost: Double
 }
 
-struct Account: Identifiable, Hashable {
+/// Requests, tokens and cost over some days.
+struct ServerUsage: Hashable {
+    var requests: Int
+    var tokens: Int
+    var cost: Double
+}
+
+struct ServerAccount: Identifiable, Hashable {
     var id: Int
     var name: String
     var platform: String
+    var type: String
     var status: String
     var schedulable: Bool
     var error: String
     var email: String?
-    var plan: String?
+    var planType: String?
+    /// The upstream subscription's end (ChatGPT's entitlement), as sub2api last read it.
     var subscriptionExpires: Date?
+    /// The expiry the owner set on the account in sub2api.
     var expiresAt: Date?
     var rateLimitReset: Date?
     var lastUsed: Date?
-    var fiveHour: QuotaWindow?
-    var sevenDay: QuotaWindow?
+    var groupIDs: [Int]
+    /// Both the 5-hour and the 7-day auto-pause are switched off on the server.
+    var autoPauseOff = false
+    var fiveHour: ServerWindow?
+    var sevenDay: ServerWindow?
     var todayRequests: Int?
     var todayTokens: Int?
     var todayCost: Double?
+    /// When it was added to sub2api.
+    var createdAt: Date?
+    /// What it served in the current subscription month (from its start, or from when it was added if later).
+    var cycle: ServerUsage?
+    var inUse: Int?
+    var capacity: Int?
 
-    /// Text in the first pair of brackets of the name ("GPT(日区)-x@y" → "日区"), else the name.
+    /// Text in the first pair of brackets of the name ("GPT(日区)-x@y" → "日区"), the label Ciallo shows.
     var label: String {
         for (open, close) in [("(", ")"), ("（", "）")] {
             if let a = name.range(of: open), let b = name.range(of: close, range: a.upperBound..<name.endIndex), a.upperBound < b.lowerBound {
@@ -34,38 +58,39 @@ struct Account: Identifiable, Hashable {
         }
         return name
     }
-
-    /// What a row is called: the label, an address without its domain.
-    var title: String {
-        guard label.contains("@") else { return label }
-        return String(label.split(separator: "@").first ?? Substring(label))
-    }
-
-    enum State: Equatable { case fine, limited(Date), paused, off, failed }
-    var state: State {
-        if status == "error" { return .failed }
-        if status != "active" { return .off }
-        if let reset = rateLimitReset, reset > Date() { return .limited(reset) }
-        return schedulable ? .fine : .paused
-    }
-
-    var planName: String? {
-        guard let plan, !plan.isEmpty else { return nil }
-        return ["plus": "Plus", "pro": "Pro", "team": "Team", "free": "Free", "enterprise": "Enterprise"][plan.lowercased()] ?? plan.capitalized
-    }
-
-    var expires: Date? { subscriptionExpires ?? expiresAt }
 }
 
-struct UserRank: Identifiable, Hashable {
+struct ServerOverview: Hashable {
+    var healthScore: Int?
+    var cpu: Double?
+    var memoryUsedMB: Int?
+    var memoryTotalMB: Int?
+    var memoryPercent: Double?
+    var dbOK: Bool?
+    var redisOK: Bool?
+    var queueDepth: Int?
+    var qps: Double?
+    var qpsPeak: Double?
+    var tps: Double?
+    var errorRate: Double?
+    var sla: Double?
+    var ttftP50: Int?
+    var durationP50: Int?
+    var requests: Int?
+    var tokens: Int?
+}
+
+struct ServerUserRank: Identifiable, Hashable {
     var id: Int
-    var name: String
+    var email: String
+    var username: String
     var cost: Double
     var requests: Int
     var tokens: Int
+    var display: String { username.isEmpty ? String(API.shortName(email).split(separator: "@").first ?? "") : username }
 }
 
-struct RequestRow: Identifiable, Hashable {
+struct ServerRequest: Identifiable, Hashable {
     var id: Int
     var at: Date
     var user: String
@@ -73,37 +98,41 @@ struct RequestRow: Identifiable, Hashable {
     var model: String
     var input: Int
     var output: Int
+    var cached: Int
     var cost: Double
-}
-
-/// One reading of an account's windows by the server's recorder.
-struct Reading: Hashable {
-    var time: Date
-    var fiveHour: Double?
-    var sevenDay: Double?
+    var durationMs: Int?
 }
 
 @Observable @MainActor
-final class Store {
-    static let shared = Store()
-
+final class AdminStore {
+    static let shared = AdminStore()
+    /// Groups and keys opened for checks carry this prefix, so they can be told apart and cleaned up.
+    static let prefix = "ciallo-"
     private static let accessKey = "access", refreshKey = "refresh"
 
     private(set) var signedIn = Keychain.get("access") != nil
     private(set) var email: String?
 
-    private(set) var accounts: [Account] = []
-    private(set) var history: [Int: [Reading]] = [:]
-    private(set) var recorderPolled: Date?
-    private(set) var recorderFailures = 0
-    private(set) var ranking: [UserRank] = []
-    private(set) var recent: [RequestRow] = []
-    private(set) var loading = false
-    private(set) var loadedAt: Date?
-    /// Why what is shown may be out of date.
-    var note: String?
-
+    private(set) var accounts: [ServerAccount] = []
+    /// The server's accounts were read in full since signing in: only then is an account missing from them gone.
+    private(set) var accountsRead = false
+    /// The group named ChatGPT, the one the accounts in real use serve; nil until read or when there is none.
+    private(set) var chatGPTGroupID: Int?
+    private(set) var overview: ServerOverview?
+    private(set) var overviewNote: String?
+    private(set) var ranking: [ServerUserRank] = []
+    private(set) var rankingCost = 0.0
+    private(set) var rankingRequests = 0
+    /// Why 用户 may be out of date: the last read of the users failed.
+    private(set) var usersNote: String?
+    private(set) var recent: [ServerRequest] = []
+    /// What the whole server cost in each clock hour (the start of the hour) over the last 90 days. 号池's chart.
+    private(set) var hourlyCost: [Date: Double] = [:]
     var rankDays = 1 { didSet { if rankDays != oldValue { Task { await loadUsers() } } } }
+    private(set) var refreshing = false
+    private(set) var refreshedAt: Date?
+    /// Why what is shown may be out of date, or what went wrong.
+    var message: String?
 
     private init() {
         #if targetEnvironment(simulator)
@@ -115,6 +144,21 @@ final class Store {
         }
         #endif
     }
+
+    #if targetEnvironment(simulator)
+    /// Made-up data for looking at the pages in the simulator (SWAPDECK_DEMO=1): nothing is read from a server.
+    static let demoMode = ProcessInfo.processInfo.environment["SWAPDECK_DEMO"] != nil
+
+    func demo(email: String, accounts: [ServerAccount], group: Int, overview: ServerOverview, ranking: [ServerUserRank],
+              recent: [ServerRequest], hourlyCost: [Date: Double]) {
+        signedIn = true; self.email = email
+        self.accounts = accounts; accountsRead = true; chatGPTGroupID = group
+        self.overview = overview; self.ranking = ranking
+        rankingCost = ranking.reduce(0) { $0 + $1.cost }; rankingRequests = ranking.reduce(0) { $0 + $1.requests }
+        self.recent = recent; self.hourlyCost = hourlyCost
+        refreshedAt = Date()
+    }
+    #endif
 
     // MARK: Session
 
@@ -142,6 +186,7 @@ final class Store {
         Keychain.set(Self.refreshKey, tokens.refresh)
         email = me["email"] as? String
         signedIn = true
+        message = nil
         await refresh()
         return .done
     }
@@ -149,12 +194,16 @@ final class Store {
     func signOut() {
         Keychain.set(Self.accessKey, nil)
         Keychain.set(Self.refreshKey, nil)
-        signedIn = false
-        email = nil; accounts = []; history = [:]; ranking = []; recent = []; recorderPolled = nil; note = nil; loadedAt = nil
+        signedIn = false; email = nil
+        accounts = []; accountsRead = false; chatGPTGroupID = nil; overview = nil; overviewNote = nil
+        ranking = []; rankingCost = 0; rankingRequests = 0; usersNote = nil; recent = []; hourlyCost = [:]
+        refreshedAt = nil; message = nil
+        UsageHistory.shared.clear()
+        CheckStore.shared.clear()
     }
 
-    /// The access token, renewed first when `renew`; nil when it cannot be.
-    private func token(renew: Bool) async -> String? {
+    /// The access token, renewed first when `renew`; nil when signed out or it cannot be renewed.
+    func token(renew: Bool = false) async -> String? {
         if !renew { return Keychain.get(Self.accessKey) }
         guard let refresh = Keychain.get(Self.refreshKey), case .success(let renewed) = await API.refresh(refresh) else { return nil }
         Keychain.set(Self.accessKey, renewed.access)
@@ -173,32 +222,78 @@ final class Store {
         return .failure(API.Failure(status: 401, message: "登录已失效，请重新登录。"))
     }
 
-    private func swapdeck(_ path: String, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<Data, API.Failure> {
+    /// A call to the recorder or check service beside the relay (`checks/…` for the latter); renewed once like `api`.
+    func swapdeck(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<Data, API.Failure> {
         for renew in [false, true] {
             guard let token = await token(renew: renew) else { break }
-            let result = await API.swapdeck(path, query: query, body: body, token: token)
+            let result = await API.swapdeck(path, method: method, query: query, body: body, token: token)
             guard case .failure(let failure) = result, failure.status == 401 else { return result }
         }
-        return .failure(API.Failure(status: 401, message: "登录已失效"))
+        return .failure(API.Failure(status: 401, message: "登录已失效，请重新登录。"))
+    }
+
+    /// The check service, signed in as this admin.
+    func checks(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<Data, API.Failure> {
+        await swapdeck("checks/" + path, method: method, query: query, body: body)
     }
 
     private func expired() {
         guard signedIn else { return }
+        #if targetEnvironment(simulator)
+        if Self.demoMode { message = "演示数据：没有连接服务器"; return }
+        #endif
         signOut()
-        note = "登录已失效，请重新登录。"
+        message = "登录已失效，请重新登录。"
     }
 
     // MARK: Reading
 
+    /// Reads everything again. Asked while a read is under way, it reads once more when that one ends, so what
+    /// a check that just finished used is never missed.
     func refresh() async {
-        guard signedIn, !loading else { return }
-        loading = true
-        defer { loading = false; loadedAt = Date() }
-        if email == nil, case .success(let me) = await api("user/profile") { email = me["email"] as? String }
-        async let a: Void = loadAccounts()
-        async let b: Void = loadUsers()
-        async let c: Void = loadHistory()
-        _ = await (a, b, c)
+        guard signedIn else { return }
+        #if targetEnvironment(simulator)
+        if Self.demoMode { refreshedAt = Date(); return }
+        #endif
+        if refreshing { again = true; return }
+        refreshing = true
+        defer { refreshing = false; refreshedAt = Date() }
+        repeat {
+            again = false
+            if email == nil, case .success(let me) = await api("user/profile") { email = me["email"] as? String }
+            async let a: Void = loadAccounts()
+            async let b: Void = loadOverview()
+            async let c: Void = loadUsers()
+            async let d: Void = loadGroups()
+            async let e: Void = loadHourlyCost()
+            _ = await (a, b, c, d, e)
+            await loadHistory()
+        } while again && signedIn
+        guard signedIn else { return }
+        if !CheckStore.shared.loaded { await CheckStore.shared.load() }
+        await CheckStore.shared.follow(accounts)
+        RemovedAccounts.shared.update()
+    }
+
+    private var again = false
+
+    /// What the server's recorder read since last time.
+    private func loadHistory() async {
+        let history = UsageHistory.shared
+        guard case .success(let data) = await swapdeck("history", query: [URLQueryItem(name: "since", value: API.iso(history.cursor))]) else { return }
+        guard let reply = UsageHistory.reply(data) else { return }
+        history.merge(reply)
+        if reply.failures >= 3 {
+            message = "服务器记录器已连续 \(reply.failures) 次没读到额度" + (reply.error.map { "：\($0)" } ?? "")
+        }
+    }
+
+    /// Finds the ChatGPT group by name, whatever its case. A failed read keeps what was found before.
+    private func loadGroups() async {
+        guard case .success(let data) = await api("admin/groups/all") else { return }
+        chatGPTGroupID = API.list(data)
+            .first { ($0["name"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() == "chatgpt" }
+            .flatMap { API.int($0["id"]) }
     }
 
     private func loadAccounts() async {
@@ -209,9 +304,9 @@ final class Store {
             case .success(let data):
                 let items = API.list(data)
                 rows += items
-                if items.count == 100 { continue }
+                if items.count < 100 { break } else { continue }
             case .failure(let failure):
-                if failure.status != 401 { note = "读取账号失败：\(failure.message)" }
+                if failure.status != 401 { message = "读取账号失败：\(failure.message)" }
                 return
             }
             break
@@ -220,8 +315,13 @@ final class Store {
         let ids = list.map(\.id)
         async let usage = api("admin/accounts/usage/batch", body: ["account_ids": ids])
         async let today = api("admin/accounts/today-stats/batch", body: ["account_ids": ids])
+        async let busy = api("admin/ops/concurrency")
+        let read = list
+        async let cycles = loadCycles(read)
         let usageMap = (try? await usage.get())?["usage"] as? [String: Any] ?? [:]
         let todayMap = (try? await today.get())?["stats"] as? [String: Any] ?? [:]
+        let busyMap = (try? await busy.get())?["account"] as? [String: Any] ?? [:]
+        let cycleMap = await cycles
         for i in list.indices {
             let key = String(list[i].id)
             if let info = usageMap[key] as? [String: Any] {
@@ -233,141 +333,348 @@ final class Store {
                 list[i].todayTokens = API.int(stats["tokens"])
                 list[i].todayCost = API.number(stats["cost"])
             }
+            if let load = busyMap[key] as? [String: Any] {
+                list[i].inUse = API.int(load["current_in_use"])
+                list[i].capacity = API.int(load["max_capacity"])
+            }
+            list[i].cycle = cycleMap[list[i].id]
         }
         accounts = list
-        note = nil
+        accountsRead = true
+        if message?.hasPrefix("读取账号失败") == true { message = nil }
     }
 
-    /// The recorder's readings of the last 7 days, for each account's chart, and how the recorder is doing.
-    private func loadHistory() async {
-        let since = API.iso(Date().addingTimeInterval(-7 * 86400))
-        guard case .success(let data) = await swapdeck("history", query: [URLQueryItem(name: "since", value: since)]),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        recorderPolled = API.date(object["polledAt"])
-        recorderFailures = API.int(object["failures"]) ?? 0
-        var out: [Int: [Reading]] = [:]
-        for row in object["records"] as? [[String: Any]] ?? [] {
-            guard let id = API.int(row["id"]), let time = API.date(row["time"]) else { continue }
-            let five = (row["fiveHour"] as? [String: Any]).flatMap { API.number($0["pct"]) }
-            let seven = (row["sevenDay"] as? [String: Any]).flatMap { API.number($0["pct"]) }
-            out[id, default: []].append(Reading(time: time, fiveHour: five, sevenDay: seven))
+    private func loadOverview() async {
+        switch await api("admin/ops/dashboard/overview") {
+        case .success(let data):
+            let system = data["system_metrics"] as? [String: Any] ?? [:]
+            let qps = data["qps"] as? [String: Any] ?? [:]
+            overview = ServerOverview(
+                healthScore: API.int(data["health_score"]),
+                cpu: API.number(system["cpu_usage_percent"]),
+                memoryUsedMB: API.int(system["memory_used_mb"]), memoryTotalMB: API.int(system["memory_total_mb"]),
+                memoryPercent: API.number(system["memory_usage_percent"]),
+                dbOK: system["db_ok"] as? Bool, redisOK: system["redis_ok"] as? Bool,
+                queueDepth: API.int(system["concurrency_queue_depth"]),
+                qps: API.number(qps["current"]), qpsPeak: API.number(qps["peak"]),
+                tps: API.number((data["tps"] as? [String: Any])?["current"]),
+                errorRate: API.number(data["error_rate"]), sla: API.number(data["sla"]),
+                ttftP50: API.int((data["ttft"] as? [String: Any])?["p50_ms"]),
+                durationP50: API.int((data["duration"] as? [String: Any])?["p50_ms"]),
+                requests: API.int(data["request_count_total"]), tokens: API.int(data["token_consumed"]))
+            overviewNote = nil
+        case .failure(let failure):
+            overview = nil
+            overviewNote = "读不到服务器负载（\(failure.message)）。需要在 sub2api 里开启运维监控。"
         }
-        for id in out.keys { out[id]?.sort { $0.time < $1.time } }
-        history = out
     }
 
+    /// The server's cost by clock hour. sub2api names each hour in its database's time zone ("2026-12-07 15:00"),
+    /// Asia/Hong_Kong on this server; a failed read keeps what was read before.
+    private func loadHourlyCost() async {
+        let day = Self.dayFormatter(zone: Self.databaseZone)
+        let end = Date(), start = end.addingTimeInterval(-89 * 86400)
+        let query = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
+                     URLQueryItem(name: "granularity", value: "hour"), URLQueryItem(name: "timezone", value: Self.databaseZone.identifier)]
+        guard case .success(let data) = await api("admin/dashboard/trend", query: query) else { return }
+        var out: [Date: Double] = [:]
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = Self.databaseZone
+        for row in data["trend"] as? [[String: Any]] ?? [] {
+            let n = (row["date"] as? String ?? "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            guard n.count >= 4, let hour = calendar.date(from: DateComponents(year: n[0], month: n[1], day: n[2], hour: n[3])) else { continue }
+            out[hour, default: 0] += API.number(row["cost"]) ?? API.number(row["actual_cost"]) ?? 0
+        }
+        hourlyCost = out
+    }
+
+    static let databaseZone = TimeZone(identifier: "Asia/Hong_Kong") ?? .current
+
+    private static func dayFormatter(zone: TimeZone = .current) -> DateFormatter {
+        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"; day.locale = Locale(identifier: "en_US_POSIX"); day.timeZone = zone
+        return day
+    }
+
+    /// The server's users who used anything in the chosen days, with what they used. A read that ends after the
+    /// days were switched is dropped.
     func loadUsers() async {
         guard signedIn else { return }
+        #if targetEnvironment(simulator)
+        if Self.demoMode { return }
+        #endif
         let days = rankDays
-        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"; day.locale = Locale(identifier: "en_US_POSIX")
+        let day = Self.dayFormatter()
         let end = Date(), start = Calendar.current.date(byAdding: .day, value: -(days - 1), to: end) ?? end
-        let zone = TimeZone.current.identifier
-        async let rank = api("admin/dashboard/users-ranking", query: [
-            URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
-            URLQueryItem(name: "timezone", value: zone), URLQueryItem(name: "limit", value: "200")])
-        async let logs = api("admin/usage", query: [URLQueryItem(name: "page", value: "1"), URLQueryItem(name: "page_size", value: "60"),
-                                                    URLQueryItem(name: "timezone", value: zone)])
-        if case .success(let data) = await rank, days == rankDays {
-            ranking = (data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
-                guard let id = API.int(row["user_id"]) else { return nil }
-                let username = (row["username"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                let email = API.shortName(row["email"] as? String ?? "#\(id)")
-                return UserRank(id: id, name: username ?? String(email.split(separator: "@").first ?? Substring(email)),
-                                cost: API.number(row["actual_cost"]) ?? 0, requests: API.int(row["requests"]) ?? 0, tokens: API.int(row["tokens"]) ?? 0)
+        let range = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
+                     URLQueryItem(name: "timezone", value: TimeZone.current.identifier)]
+        async let rank = api("admin/dashboard/users-ranking", query: range + [URLQueryItem(name: "limit", value: "50")])
+        async let logs = api("admin/usage", query: [URLQueryItem(name: "page", value: "1"), URLQueryItem(name: "page_size", value: "40"),
+                                                    URLQueryItem(name: "timezone", value: TimeZone.current.identifier)])
+        let ranked = await rank
+        if days == rankDays {
+            switch ranked {
+            case .success(let data):
+                ranking = (data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
+                    guard let id = API.int(row["user_id"]) else { return nil }
+                    return ServerUserRank(id: id, email: row["email"] as? String ?? "", username: row["username"] as? String ?? "",
+                                          cost: API.number(row["actual_cost"]) ?? 0, requests: API.int(row["requests"]) ?? 0,
+                                          tokens: API.int(row["tokens"]) ?? 0)
+                }
+                .filter { $0.requests > 0 || $0.cost > 0 }
+                .sorted { ($0.cost, $0.requests, $1.display) > ($1.cost, $1.requests, $0.display) }
+                // The server's totals cover every user, also any past the 50 the ranking returns.
+                rankingCost = API.number(data["total_actual_cost"]) ?? ranking.reduce(0) { $0 + $1.cost }
+                rankingRequests = API.int(data["total_requests"]) ?? ranking.reduce(0) { $0 + $1.requests }
+                usersNote = nil
+            case .failure(let failure):
+                usersNote = "读取用户失败：\(failure.message)，下面是上次读到的。"
             }
-            .filter { $0.requests > 0 || $0.cost > 0 }
-            .sorted { ($0.cost, $0.requests) > ($1.cost, $1.requests) }
         }
         if case .success(let data) = await logs {
             recent = API.list(data).compactMap { row in
                 guard let id = API.int(row["id"]), let at = API.date(row["created_at"]) else { return nil }
                 let user = row["user"] as? [String: Any]
-                let name = (user?["username"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                    ?? API.shortName(user?["email"] as? String ?? "#\(API.int(row["user_id"]) ?? 0)")
-                return RequestRow(id: id, at: at, user: name, accountID: API.int(row["account_id"]) ?? 0, model: row["model"] as? String ?? "—",
-                                  input: API.int(row["input_tokens"]) ?? 0, output: API.int(row["output_tokens"]) ?? 0,
-                                  cost: API.number(row["actual_cost"]) ?? API.number(row["total_cost"]) ?? 0)
+                let name = (user?["username"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? API.shortName(user?["email"] as? String ?? "#\(API.int(row["user_id"]) ?? 0)")
+                return ServerRequest(id: id, at: at, user: name, accountID: API.int(row["account_id"]) ?? 0, model: row["model"] as? String ?? "—",
+                                     input: API.int(row["input_tokens"]) ?? 0, output: API.int(row["output_tokens"]) ?? 0,
+                                     cached: API.int(row["cache_read_tokens"]) ?? 0,
+                                     cost: API.number(row["actual_cost"]) ?? API.number(row["total_cost"]) ?? 0,
+                                     durationMs: API.int(row["duration_ms"]))
             }
         }
     }
 
-    func account(_ id: Int) -> Account? { accounts.first { $0.id == id } }
+    func account(_ id: Int) -> ServerAccount? { accounts.first { $0.id == id } }
 
-    // MARK: Writing
+    // MARK: Parsing
 
-    /// Pauses or resumes scheduling: a paused account keeps its quota but gets no new requests.
-    func setSchedulable(_ id: Int, _ on: Bool) async -> String? {
-        if case .failure(let failure) = await api("admin/accounts/\(id)/schedulable", body: ["schedulable": on]) {
-            return (on ? "恢复调度失败：" : "暂停调度失败：") + failure.message
+    /// Only the fields shown are taken: the row's `credentials` also holds the account's tokens, which are not kept.
+    private static func account(_ row: [String: Any]) -> ServerAccount? {
+        guard let id = API.int(row["id"]) else { return nil }
+        let credentials = row["credentials"] as? [String: Any] ?? [:]
+        let extra = row["extra"] as? [String: Any] ?? [:]
+        func text(_ value: Any?) -> String? { (value as? String).flatMap { $0.isEmpty ? nil : $0 } }
+        return ServerAccount(
+            id: id, name: row["name"] as? String ?? "#\(id)", platform: row["platform"] as? String ?? "", type: row["type"] as? String ?? "",
+            status: row["status"] as? String ?? "", schedulable: row["schedulable"] as? Bool ?? true, error: row["error_message"] as? String ?? "",
+            email: text(credentials["email"]) ?? text(row["parent_email"]),
+            planType: text(credentials["plan_type"]) ?? text(row["parent_plan_type"]),
+            subscriptionExpires: API.date(credentials["subscription_expires_at"]) ?? API.date(row["parent_subscription_expires_at"]),
+            expiresAt: API.date(row["expires_at"]), rateLimitReset: API.date(row["rate_limit_reset_at"]), lastUsed: API.date(row["last_used_at"]),
+            groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(API.int),
+            autoPauseOff: extra["auto_pause_5h_disabled"] as? Bool == true && extra["auto_pause_7d_disabled"] as? Bool == true,
+            createdAt: API.date(row["created_at"]))
+    }
+
+    /// The day the account's current subscription month began: a month before its end, stepped back further for
+    /// a longer plan, but never before the account was added. Nil when neither is known.
+    static func cycleStart(_ account: ServerAccount, now: Date = Date()) -> Date? {
+        guard var start = account.subscriptionExpires else { return account.createdAt }
+        let calendar = Calendar.current
+        repeat {
+            guard let earlier = calendar.date(byAdding: .month, value: -1, to: start) else { break }
+            start = earlier
+        } while start > now
+        if let added = account.createdAt, added > start { return added }
+        return start
+    }
+
+    /// What each account served since its `cycleStart`, by whole days in this phone's time zone.
+    private func loadCycles(_ list: [ServerAccount]) async -> [Int: ServerUsage] {
+        let day = Self.dayFormatter()
+        let today = day.string(from: Date()), zone = TimeZone.current.identifier
+        let asks: [(Int, String)] = list.compactMap { account in Self.cycleStart(account).map { (account.id, day.string(from: $0)) } }
+        return await withTaskGroup(of: (Int, ServerUsage?).self) { group in
+            for (id, start) in asks {
+                group.addTask { @MainActor in
+                    let query = [URLQueryItem(name: "account_id", value: String(id)), URLQueryItem(name: "start_date", value: start),
+                                 URLQueryItem(name: "end_date", value: today), URLQueryItem(name: "timezone", value: zone)]
+                    guard case .success(let data) = await self.api("admin/usage/stats", query: query) else { return (id, nil) }
+                    return (id, ServerUsage(requests: API.int(data["total_requests"]) ?? 0, tokens: API.int(data["total_tokens"]) ?? 0,
+                                            cost: API.number(data["total_account_cost"]) ?? API.number(data["total_cost"]) ?? 0))
+                }
+            }
+            var found: [Int: ServerUsage] = [:]
+            for await (id, usage) in group { if let usage { found[id] = usage } }
+            return found
         }
-        if let i = accounts.firstIndex(where: { $0.id == id }) { accounts[i].schedulable = on }
-        return nil
     }
 
-    func clearError(_ id: Int) async -> String? {
-        if case .failure(let failure) = await api("admin/accounts/\(id)/clear-error", body: [String: Any]()) { return "清除错误失败：\(failure.message)" }
-        await refresh()
-        return nil
+    private static func window(_ value: Any?) -> ServerWindow? {
+        guard let w = value as? [String: Any] else { return nil }
+        let stats = w["window_stats"] as? [String: Any] ?? [:]
+        return ServerWindow(utilization: API.number(w["utilization"]) ?? 0, resetsAt: API.date(w["resets_at"]),
+                            requests: API.int(stats["requests"]) ?? 0, tokens: API.int(stats["tokens"]) ?? 0,
+                            cost: API.number(stats["cost"]) ?? 0)
     }
 
-    func clearRateLimit(_ id: Int) async -> String? {
-        if case .failure(let failure) = await api("admin/accounts/\(id)/clear-rate-limit", body: [String: Any]()) { return "解除限流失败：\(failure.message)" }
-        await refresh()
-        return nil
-    }
+    // MARK: Check keys
 
-    /// Deletes the account from the server with the group and key opened to check it, and its check key from the
-    /// check service, as the Mac app does. Returns what went wrong, or nil.
-    func delete(_ account: Account) async -> String? {
-        if case .failure(let failure) = await api("admin/accounts/\(account.id)", method: "DELETE") { return "删除账号失败：\(failure.message)" }
-        accounts.removeAll { $0.id == account.id }
-        let name = API.checkPrefix + String(account.id)
+    private func ownKeys() async -> [[String: Any]] {
+        var all: [[String: Any]] = []
         for page in 1...10 {
             guard case .success(let data) = await api("keys", query: [URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "page_size", value: "100")]) else { break }
             let items = API.list(data)
-            for item in items where item["name"] as? String == name {
-                if let id = API.int(item["id"]) { _ = await api("keys/\(id)", method: "DELETE") }
-            }
+            all += items
             if items.count < 100 { break }
+        }
+        return all
+    }
+
+    /// Which account each check key on the server was opened for, by the key itself: the key is named after the
+    /// account's id, which a rename on the server does not change.
+    func checkKeyOwners() async -> [String: Int] {
+        var owners: [String: Int] = [:]
+        for item in await ownKeys() {
+            guard let name = item["name"] as? String, name.hasPrefix(Self.prefix), let id = Int(name.dropFirst(Self.prefix.count)),
+                  let key = item["key"] as? String, !key.contains("*") else { continue }
+            owners[key] = id
+        }
+        return owners
+    }
+
+    /// Removes every key and group opened for checks. Returns the removed keys and what could not be removed.
+    func removeCheckKeys() async -> (keys: Set<String>, failures: [String]) {
+        var removed = Set<String>(), failures: [String] = []
+        for item in await ownKeys() where (item["name"] as? String ?? "").hasPrefix(Self.prefix) {
+            guard let id = API.int(item["id"]) else { continue }
+            switch await api("keys/\(id)", method: "DELETE") {
+            case .success: if let key = item["key"] as? String { removed.insert(key) }
+            case .failure(let failure): failures.append("Key \(item["name"] as? String ?? ""): \(failure.message)")
+            }
+        }
+        if case .success(let data) = await api("admin/groups/all") {
+            for group in API.list(data) where (group["name"] as? String ?? "").hasPrefix(Self.prefix) {
+                guard let id = API.int(group["id"]) else { continue }
+                if case .failure(let failure) = await api("admin/groups/\(id)", method: "DELETE") {
+                    failures.append("分组 \(group["name"] as? String ?? ""): \(failure.message)")
+                }
+            }
+        }
+        return (removed, failures)
+    }
+
+    // MARK: Writing
+
+    /// Takes an account out of the ChatGPT group, or puts it back. Out of it, users' requests no longer reach it, and
+    /// its 5-hour and 7-day auto-pause is switched off so it can be checked whatever its usage; back in, the
+    /// auto-pause is on again. Bulk update merges `extra` key by key rather than replacing it.
+    func setInChatGPT(_ account: ServerAccount, _ on: Bool) async -> String? {
+        let verb = on ? "放回 ChatGPT 分组失败：" : "移出 ChatGPT 分组失败："
+        guard let group = chatGPTGroupID else { return verb + "服务器上没有 ChatGPT 分组" }
+        var ids = account.groupIDs.filter { $0 != group }
+        if on { ids.append(group) }
+        let body: [String: Any] = [
+            "account_ids": [account.id],
+            "group_ids": ids,
+            "extra": ["auto_pause_5h_disabled": !on, "auto_pause_7d_disabled": !on],
+        ]
+        switch await api("admin/accounts/bulk-update", body: body) {
+        case .failure(let failure):
+            return verb + failure.message
+        case .success(let data):
+            if API.int(data["failed"]) ?? 0 > 0 {
+                let reason = (data["results"] as? [[String: Any]])?.compactMap { $0["error"] as? String }.first
+                return verb + (reason ?? "服务器没有改成")
+            }
+        }
+        if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].groupIDs = ids; accounts[i].autoPauseOff = !on }
+        return nil
+    }
+
+    /// Deletes an upstream account from the server, with the group and key opened to check it. Returns what
+    /// went wrong, or nil.
+    func deleteAccount(_ account: ServerAccount) async -> String? {
+        if case .failure(let failure) = await api("admin/accounts/\(account.id)", method: "DELETE") {
+            return "删除账号失败：\(failure.message)"
+        }
+        accounts.removeAll { $0.id == account.id }
+        let name = Self.prefix + String(account.id)
+        for item in await ownKeys() where item["name"] as? String == name {
+            if let id = API.int(item["id"]) { _ = await api("keys/\(id)", method: "DELETE") }
         }
         if case .success(let data) = await api("admin/groups/all"),
            let id = API.list(data).first(where: { $0["name"] as? String == name }).flatMap({ API.int($0["id"]) }) {
             _ = await api("admin/groups/\(id)", method: "DELETE")
         }
-        var problem: String?
-        if case .success(let data) = await swapdeck("checks/script", body: ["args": ["--accounts-json"]]),
-           let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let out = (reply["out"] as? String)?.data(using: .utf8),
-           let file = try? JSONSerialization.jsonObject(with: out) as? [String: Any],
-           let entries = file["accounts"] as? [[String: Any]],
-           entries.contains(where: { $0["name"] as? String == account.name }) {
-            let kept = entries.filter { $0["name"] as? String != account.name }
-            if let input = try? JSONSerialization.data(withJSONObject: kept) {
-                let saved = await swapdeck("checks/script", body: ["args": ["--save-accounts"], "input": String(decoding: input, as: UTF8.self)])
-                if case .failure(let failure) = saved { problem = "账号已删除，但检测 Key 没去掉：\(failure.message)" }
-            }
-        }
         await refresh()
-        return problem
+        return nil
+    }
+}
+
+/// The server recorder's readings of every account's windows, the last 5 weeks of them, kept in memory: the
+/// phone keeps no file of its own, it asks the recorder for what is new each time.
+@Observable @MainActor
+final class UsageHistory {
+    static let shared = UsageHistory()
+
+    struct Window: Hashable {
+        var pct: Double
+        var reset: Date?
+        var requests: Int
+        var tokens: Int
+        var cost: Double
     }
 
-    // MARK: Parsing
-
-    private static func account(_ row: [String: Any]) -> Account? {
-        guard let id = API.int(row["id"]) else { return nil }
-        let credentials = row["credentials"] as? [String: Any] ?? [:]
-        func text(_ value: Any?) -> String? { (value as? String).flatMap { $0.isEmpty ? nil : $0 } }
-        return Account(
-            id: id, name: row["name"] as? String ?? "#\(id)", platform: row["platform"] as? String ?? "",
-            status: row["status"] as? String ?? "", schedulable: row["schedulable"] as? Bool ?? true, error: row["error_message"] as? String ?? "",
-            email: text(credentials["email"]) ?? text(row["parent_email"]),
-            plan: text(credentials["plan_type"]) ?? text(row["parent_plan_type"]),
-            subscriptionExpires: API.date(credentials["subscription_expires_at"]) ?? API.date(row["parent_subscription_expires_at"]),
-            expiresAt: API.date(row["expires_at"]), rateLimitReset: API.date(row["rate_limit_reset_at"]), lastUsed: API.date(row["last_used_at"]))
+    struct Record: Hashable {
+        var time: Date
+        var id: Int
+        var fiveHour: Window?
+        var sevenDay: Window?
     }
 
-    private static func window(_ value: Any?) -> QuotaWindow? {
-        guard let w = value as? [String: Any] else { return nil }
-        return QuotaWindow(pct: API.number(w["utilization"]) ?? 0, reset: API.date(w["resets_at"]))
+    struct Reply {
+        var records: [Record]
+        var polledAt: Date?
+        var failures: Int
+        var error: String?
+    }
+
+    private(set) var byAccount: [Int: [Record]] = [:]
+    private(set) var polledAt: Date?
+    private var newest: Date?
+    private static let kept: TimeInterval = 35 * 86400
+
+    func records(for id: Int) -> [Record] { byAccount[id] ?? [] }
+
+    /// Where the next read starts: after the newest reading here, or 5 weeks back the first time.
+    var cursor: Date { newest ?? Date().addingTimeInterval(-Self.kept) }
+
+    func clear() { byAccount = [:]; newest = nil; polledAt = nil }
+
+    #if targetEnvironment(simulator)
+    func demo(_ records: [Record]) {
+        byAccount = Dictionary(grouping: records, by: \.id).mapValues { $0.sorted { $0.time < $1.time } }
+        newest = records.map(\.time).max(); polledAt = newest
+    }
+    #endif
+
+    static func reply(_ data: Data) -> Reply? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        func window(_ value: Any?) -> Window? {
+            guard let w = value as? [String: Any], let pct = API.number(w["pct"]) else { return nil }
+            return Window(pct: pct, reset: API.date(w["reset"]), requests: API.int(w["requests"]) ?? 0,
+                          tokens: API.int(w["tokens"]) ?? 0, cost: API.number(w["cost"]) ?? 0)
+        }
+        let records: [Record] = (object["records"] as? [[String: Any]] ?? []).compactMap { row in
+            guard let id = API.int(row["id"]), let time = API.date(row["time"]) else { return nil }
+            return Record(time: time, id: id, fiveHour: window(row["fiveHour"]), sevenDay: window(row["sevenDay"]))
+        }
+        return Reply(records: records, polledAt: API.date(object["polledAt"]), failures: API.int(object["failures"]) ?? 0,
+                     error: (object["error"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    func merge(_ reply: Reply) {
+        polledAt = reply.polledAt
+        guard let latest = reply.records.map(\.time).max() else { return }
+        let since = Date().addingTimeInterval(-Self.kept)
+        var added: [Int: [Record]] = [:]
+        for record in reply.records where record.time > since { added[record.id, default: []].append(record) }
+        var next = byAccount
+        for (id, records) in added {
+            let known = Set((next[id] ?? []).map(\.time))
+            next[id] = ((next[id] ?? []) + records.filter { !known.contains($0.time) }).filter { $0.time > since }.sorted { $0.time < $1.time }
+        }
+        byAccount = next
+        newest = max(newest ?? .distantPast, latest)
     }
 }

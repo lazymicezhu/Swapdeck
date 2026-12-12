@@ -91,28 +91,48 @@ enum API {
     }
 
     /// The recorder and check service, under /swapdeck/ on the same site, signed in by the admin's own token.
-    static func swapdeck(_ path: String, query: [URLQueryItem]? = nil, body: Any? = nil, token: String) async -> Result<Data, Failure> {
-        var components = URLComponents(url: site.appendingPathComponent("swapdeck/" + path), resolvingAgainstBaseURL: false)!
-        components.queryItems = query
-        var request = URLRequest(url: components.url!)
+    static func swapdeck(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil, token: String) async -> Result<Data, Failure> {
+        var request = swapdeckRequest(path, query: query, token: token)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let method { request.httpMethod = method }
         if let body {
-            request.httpMethod = "POST"
+            request.httpMethod = method ?? "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(for: request) } catch {
-            return .failure(Failure(message: "连不上服务器上的 Swapdeck 服务"))
+            return .failure(Failure(message: (error as? URLError)?.code == .timedOut ? "检测服务请求超时" : "连不上服务器上的检测服务"))
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             let text = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            return .failure(Failure(status: status, message: text ?? (status == 401 ? "登录已失效" : "HTTP \(status)")))
+            return .failure(Failure(status: status, message: text ?? (status == 401 ? "登录已失效" : "检测服务出错（HTTP \(status)）")))
         }
         return .success(data)
     }
+
+    /// One check's events as the service sends them, one JSON object per line, from the `from`th on.
+    static func checkEvents(job: String, from: Int, token: String) async throws -> (lines: AsyncLineSequence<URLSession.AsyncBytes>, status: Int) {
+        let request = swapdeckRequest("checks/events", query: [URLQueryItem(name: "job", value: job), URLQueryItem(name: "from", value: String(from))], token: token)
+        let (bytes, response) = try await streaming.bytes(for: request)
+        return (bytes.lines, (response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    private static func swapdeckRequest(_ path: String, query: [URLQueryItem]?, token: String) -> URLRequest {
+        var components = URLComponents(url: site.appendingPathComponent("swapdeck/" + path), resolvingAgainstBaseURL: false)!
+        components.queryItems = query
+        var request = URLRequest(url: components.url!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// A check's events come slowly while a model thinks: a longer wait between bytes than ordinary calls get.
+    private static let streaming: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 120
+        return URLSession(configuration: config)
+    }()
 
     private static let reasons = [
         "INVALID_CREDENTIALS": "账号或密码不对。",
@@ -143,12 +163,25 @@ enum API {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
     }()
 
+    /// Strings already read, so a record's time is parsed once rather than on every redraw (the lists and lanes
+    /// ask for hundreds of record times each time they draw).
+    nonisolated(unsafe) private static var parsed: [String: Date?] = [:]
+    private static let parsedLock = NSLock()
+
     /// An RFC 3339 string, or Unix seconds (or milliseconds).
     static func date(_ value: Any?) -> Date? {
         if let s = value as? String, !s.isEmpty {
-            if let d = isoFraction.date(from: s) ?? isoPlain.date(from: s) { return d }
-            if let n = Double(s), n > 0 { return Date(timeIntervalSince1970: n) }
-            return nil
+            parsedLock.lock()
+            let known = parsed[s]
+            parsedLock.unlock()
+            if let known { return known }
+            var d = isoFraction.date(from: s) ?? isoPlain.date(from: s)
+            if d == nil, let n = Double(s), n > 0 { d = Date(timeIntervalSince1970: n) }
+            parsedLock.lock()
+            if parsed.count > 20_000 { parsed.removeAll(keepingCapacity: true) }
+            parsed[s] = .some(d)
+            parsedLock.unlock()
+            return d
         }
         if let n = number(value), n > 0 { return Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n) }
         return nil

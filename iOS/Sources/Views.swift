@@ -1,469 +1,335 @@
 import SwiftUI
-import Charts
+import UIKit
 
 // MARK: App
 
 @main
 struct PhoneApp: App {
+    init() {
+        #if targetEnvironment(simulator)
+        if AdminStore.demoMode { Demo.load() }
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup { RootView() }
     }
 }
 
-enum Tab: Hashable { case accounts, users, requests }
-
+/// The Mac app's 站点, on the phone: the list of accounts is the home page; 详情 pushes 概览 in from the right, and
+/// an account in it (or 看详情 on a row) pushes that account's page. Back is the system's edge swipe.
 struct RootView: View {
-    @State private var store = Store.shared
-    @State private var tab = RootView.firstTab
+    @State private var nav = SiteNav.shared
+    private var admin = AdminStore.shared
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        Group {
-            if store.signedIn {
-                TabView(selection: $tab) {
-                    AccountsView().tabItem { Label("账号", systemImage: "rectangle.stack") }.tag(Tab.accounts)
-                    UsersView(tab: $tab).tabItem { Label("用户", systemImage: "person") }.tag(Tab.users)
-                    RequestsView().tabItem { Label("请求", systemImage: "list.bullet") }.tag(Tab.requests)
-                }
-                .tint(.primary)
-                // Read again every minute while on screen, as the recorder does.
-                .task(id: phase) {
-                    guard phase == .active else { return }
-                    while !Task.isCancelled {
-                        await store.refresh()
-                        try? await Task.sleep(for: .seconds(60))
+        NavigationStack(path: $nav.path) {
+            SitePage()
+                .navigationDestination(for: SiteRoute.self) { route in
+                    switch route {
+                    case .overview: OverviewPage()
+                    case .account(let name): AccountPage(name: name)
                     }
                 }
-            } else {
-                LoginView()
-            }
+        }
+        .tint(Color.primary)
+        .overlay(alignment: .bottom) { Toast(message: siteMessage) }
+        .siteQuestions()
+        // Read again every minute while on screen, as the Mac app does.
+        .task(id: "\(phase == .active)\(admin.signedIn)") {
+            guard phase == .active, admin.signedIn else { return }
+            await RefreshClock.shared.run()
         }
     }
 }
 
-#if targetEnvironment(simulator)
-// For screenshots in the simulator: SWAPDECK_PAGE=users | requests | account:<id> at launch.
-private let launchPage = ProcessInfo.processInfo.environment["SWAPDECK_PAGE"] ?? ""
-extension RootView {
-    static var firstTab: Tab { launchPage == "users" ? .users : launchPage == "requests" ? .requests : .accounts }
-}
-extension AccountsView {
-    static var firstPath: [Int] { launchPage.hasPrefix("account:") ? [Int(launchPage.dropFirst(8))].compactMap { $0 } : [] }
-}
-#else
-extension RootView { static var firstTab: Tab { .accounts } }
-extension AccountsView { static var firstPath: [Int] { [] } }
-#endif
+// MARK: Refresh
 
-// MARK: Accounts
+/// The minute everything is read on, as in the Mac app: while the app is in front and signed in, the first beat at
+/// once. Pulling a page down or tapping the ring is a beat ahead of time: it reads everything and starts the minute again.
+@Observable @MainActor
+final class RefreshClock {
+    static let shared = RefreshClock()
+    static let interval: TimeInterval = 60
 
-struct AccountsView: View {
-    @State private var store = Store.shared
-    @State private var path = AccountsView.firstPath
+    /// When the next beat is due, while the clock runs.
+    private(set) var next: Date?
+    private(set) var busy = false
+    /// Runs under way: one stopping as the next starts may end after it has begun.
+    private var runs = 0
+
+    /// Counts until cancelled.
+    func run() async {
+        runs += 1
+        defer { runs -= 1; if runs == 0 { next = nil } }
+        while !Task.isCancelled {
+            if Date() >= (next ?? .distantPast) { await beat() }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    /// Reads now. The minute is counted from the start of the beat, so beats stay a minute apart however long the
+    /// reads take. `checks` reads the check records again in full too, as a refresh by hand does.
+    func beat(checks: Bool = false) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        if runs > 0 { next = Date().addingTimeInterval(Self.interval) }
+        await AdminStore.shared.refresh()
+        if checks, AdminStore.shared.signedIn { await CheckStore.shared.load() }
+    }
+}
+
+/// The Mac app's refresh ring, after a page's title: what is left of the minute until the next refresh, emptying
+/// clockwise; a short arc running round it while a read is under way. A tap refreshes now.
+struct RefreshRing: View {
+    private var clock = RefreshClock.shared
+    private var admin = AdminStore.shared
+    @State private var spin = false
 
     var body: some View {
-        NavigationStack(path: $path) {
-            List {
-                Section {
-                    ForEach(store.accounts) { account in
-                        NavigationLink(value: account.id) { AccountRow(account: account) }
-                    }
-                } header: {
-                    Text(summary).textCase(nil)
-                } footer: {
-                    if let note = store.note { Text(note).foregroundStyle(Palette.warn) }
-                    else if store.recorderFailures >= 3 { Text("服务器记录器已连续 \(store.recorderFailures) 次没读到额度").foregroundStyle(Palette.warn) }
+        if admin.signedIn, let next = clock.next {
+            Button { Task { await clock.beat(checks: true) } } label: {
+                Group {
+                    if clock.busy || admin.refreshing { spinner } else { countdown(next) }
                 }
+                .frame(width: 13 * zoom, height: 13 * zoom)
+                .padding(10)
+                .contentShape(Rectangle())
             }
-            .listStyle(.insetGrouped)
-            .overlay {
-                if store.accounts.isEmpty {
-                    if store.loading { ProgressView() }
-                    else { ContentUnavailableView("没有账号", systemImage: "rectangle.stack", description: Text(store.note ?? "下拉刷新")) }
-                }
-            }
-            .navigationTitle("账号")
-            .navigationDestination(for: Int.self) { AccountDetailView(id: $0) }
-            .refreshable { await store.refresh() }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        if let email = store.email { Text(API.shortName(email)) }
-                        Button("退出登录", role: .destructive) { store.signOut() }
-                    } label: { Image(systemName: "person.crop.circle") }
-                }
-            }
+            .buttonStyle(.plain)
+            .padding(-10)
+            .accessibilityLabel("刷新")
         }
     }
 
-    private var summary: String {
-        var parts = ["\(store.accounts.count) 个"]
-        let today = store.accounts.compactMap(\.todayCost).reduce(0, +)
-        parts.append("今日 " + Format.money(today))
-        if let polled = store.recorderPolled { parts.append("记录器 " + Format.ago(polled)) }
-        return parts.joined(separator: " · ")
-    }
-}
-
-struct AccountRow: View {
-    let account: Account
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Text(account.title).font(.body.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                    .foregroundStyle(account.state == .paused || account.state == .off ? .secondary : .primary)
-                Text(tag.text).font(.caption).foregroundStyle(tag.tint ?? .secondary).lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            VStack(spacing: 5) {
-                QuotaBar(name: "5h", window: account.fiveHour, dim: dim)
-                QuotaBar(name: "7d", window: account.sevenDay, dim: dim)
-            }
+    private var spinner: some View {
+        ZStack {
+            Circle().stroke(Color.green.opacity(0.15), lineWidth: 1.5 * zoom)
+            Circle().trim(from: 0, to: 0.28)
+                .stroke(Color.green, style: StrokeStyle(lineWidth: 1.5 * zoom, lineCap: .round))
+                .rotationEffect(.degrees(spin ? 270 : -90))
+                .animation(.linear(duration: 0.8).repeatForever(autoreverses: false), value: spin)
         }
-        .padding(.vertical, 4)
+        .onAppear { spin = true }
+        .onDisappear { spin = false }
     }
 
-    private var dim: Bool { account.state == .paused || account.state == .off }
-
-    private var tag: (text: String, tint: Color?) {
-        switch account.state {
-        case .failed: ("出错", Palette.alarm)
-        case .limited(let until): ("限流到 " + Format.clock(until), Palette.warn)
-        case .paused: ("已暂停调度", nil)
-        case .off: ("已停用", nil)
-        case .fine: (account.planName ?? "", nil)
+    private func countdown(_ next: Date) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let left = max(0, min(1, next.timeIntervalSince(context.date) / RefreshClock.interval))
+            ZStack {
+                Circle().stroke(Color.green.opacity(0.15), lineWidth: 1.5 * zoom)
+                Circle().trim(from: 1 - left, to: 1)
+                    .stroke(Color.green, style: StrokeStyle(lineWidth: 1.5 * zoom, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 1), value: left)
+            }
+            .accessibilityValue("\(Int((left * RefreshClock.interval).rounded())) 秒后自动刷新")
         }
     }
 }
 
-struct QuotaBar: View {
-    let name: String
-    let window: QuotaWindow?
-    var dim = false
+enum SiteRoute: Hashable { case overview, account(String) }
 
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(name).font(.caption2).foregroundStyle(.secondary).frame(width: 20, alignment: .leading)
-            Capsule().fill(Color.primary.opacity(0.08)).frame(height: 4)
-                .overlay(alignment: .leading) {
-                    GeometryReader { g in
-                        Capsule().fill(Color.primary.opacity(dim ? 0.3 : 1))
-                            .frame(width: g.size.width * min(1, max(0, (window?.pct ?? 0) / 100)))
-                    }
-                }
-            Text(window.map { Format.percent($0.pct) } ?? "—")
-                .font(.caption.weight(.medium)).monospacedDigit()
-                .foregroundStyle(window.map { Palette.heat($0.pct) } ?? .secondary)
-                .frame(width: 40, alignment: .trailing)
-        }
+@Observable @MainActor
+final class SiteNav {
+    static let shared = SiteNav()
+    var path: [SiteRoute] = []
+    #if targetEnvironment(simulator)
+    /// For screenshots: SWAPDECK_SCROLL=0…1 opens the pushed page that far down.
+    let anchor = UnitPoint(x: 0.5, y: Double(ProcessInfo.processInfo.environment["SWAPDECK_SCROLL"] ?? "") ?? 0)
+    #endif
+
+    private init() {
+        #if targetEnvironment(simulator)
+        // For screenshots: SWAPDECK_PAGE=overview | account:<name> opens that page at launch.
+        let page = ProcessInfo.processInfo.environment["SWAPDECK_PAGE"] ?? ""
+        if page == "overview" { path = [.overview] }
+        else if page.hasPrefix("account:") { path = [.overview, .account(String(page.dropFirst(8)))] }
+        #endif
+    }
+
+    func overview() { path = [.overview] }
+
+    func open(_ name: String) {
+        if case .account(let open)? = path.last, open == name { return }
+        path.append(.account(name))
+    }
+
+    /// Accounts whose records were deleted for good have no page left to show.
+    func close(_ names: [String]) {
+        path.removeAll { if case .account(let name) = $0 { return names.contains(name) } else { return false } }
     }
 }
 
-// MARK: Account detail
+// MARK: Questions
 
-struct AccountDetailView: View {
-    let id: Int
-    @State private var store = Store.shared
-    @State private var working = false
-    @State private var problem: String?
-    @State private var confirmDelete = false
-    @Environment(\.dismiss) private var dismiss
+/// What a menu anywhere asks before it acts: answered on the root, so it shows once whichever page asked.
+@Observable @MainActor
+final class SiteAsk {
+    static let shared = SiteAsk()
+    var signingIn = false
+    var cleanup = false
+    var delete: SiteAccount?
+    var forget: [SiteAccount] = []
+    var exported: Exported?
 
-    var body: some View {
-        if let account = store.account(id) {
-            content(account)
-        } else {
-            ContentUnavailableView("服务器上已经没有这个账号", systemImage: "rectangle.stack")
-        }
-    }
+    struct Exported: Identifiable { let url: URL; var id: URL { url } }
 
-    private func content(_ account: Account) -> some View {
-        List {
-            Section {
-                LabeledContent("5 小时", value: windowText(account.fiveHour))
-                LabeledContent("7 天", value: windowText(account.sevenDay))
-                HistoryChart(readings: store.history[account.id] ?? [])
-            } header: {
-                Text(subtitle(account)).textCase(nil)
-            }
-
-            if account.state == .failed, !account.error.isEmpty {
-                Section("错误") { Text(account.error).font(.footnote).foregroundStyle(Palette.alarm) }
-            }
-
-            Section("今日") {
-                LabeledContent("请求", value: account.todayRequests.map(String.init) ?? "—")
-                LabeledContent("Token", value: account.todayTokens.map(Format.tokens) ?? "—")
-                LabeledContent("费用", value: account.todayCost.map(Format.money) ?? "—")
-                LabeledContent("最近使用", value: account.lastUsed.map(Format.ago) ?? "—")
-            }
-
-            Section {
-                Toggle("参与调度", isOn: Binding(get: { account.schedulable }, set: { on in
-                    act { await store.setSchedulable(account.id, on) }
-                }))
-                .tint(Color(UIColor.systemGreen))
-                .disabled(working)
-                if account.state == .failed {
-                    Button("清除错误") { act { await store.clearError(account.id) } }.disabled(working)
-                }
-                if case .limited = account.state {
-                    Button("解除限流") { act { await store.clearRateLimit(account.id) } }.disabled(working)
-                }
-                Button("从服务器删除…", role: .destructive) { confirmDelete = true }
-                    .frame(maxWidth: .infinity).disabled(working)
-            } header: {
-                Text("管理")
-            } footer: {
-                Text("暂停调度后不再给这个账号分配新请求，额度和记录不变。")
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle(account.title)
-        .refreshable { await store.refresh() }
-        .confirmationDialog("从服务器删除「\(account.label)」？", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("删除", role: .destructive) {
-                act {
-                    let error = await store.delete(account)
-                    if error == nil { dismiss() }
-                    return error
-                }
-            }
-        } message: {
-            Text("会在 \(API.site.host ?? "站点") 上删除这个上游账号，连同为检测它开的分组和 Key。用户将不再经它请求，删除后不能恢复。")
-        }
-        .alert("没有完成", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-            Button("好") {}
-        } message: { Text(problem ?? "") }
-        .overlay { if working { ProgressView().controlSize(.large) } }
-    }
-
-    private func act(_ work: @escaping () async -> String?) {
-        working = true
-        Task {
-            problem = await work()
-            working = false
-        }
-    }
-
-    private func subtitle(_ account: Account) -> String {
-        var parts: [String] = []
-        if let email = account.email, email != account.title { parts.append(email) }
-        if let plan = account.planName { parts.append("ChatGPT " + plan) }
-        if let end = account.expires { parts.append("订阅到 " + Format.day(end)) }
-        if account.platform != "openai", !account.platform.isEmpty { parts.append(account.platform) }
-        return parts.joined(separator: " · ")
-    }
-
-    private func windowText(_ window: QuotaWindow?) -> String {
-        guard let window else { return "—" }
-        guard let reset = window.reset, reset > Date() else { return Format.percent(window.pct) }
-        return Format.percent(window.pct) + " · " + Format.reset(reset)
+    func export() {
+        Task { if let url = await CheckStore.shared.exportCSV() { exported = Exported(url: url) } }
     }
 }
 
-struct HistoryChart: View {
-    let readings: [Reading]
+private struct SiteQuestions: ViewModifier {
+    @State private var ask = SiteAsk.shared
 
-    private struct Point: Identifiable { var id: String; var time: Date; var value: Double; var series: String }
-
-    private var points: [Point] {
-        let start = Date().addingTimeInterval(-7 * 86400)
-        var out: [Point] = []
-        for r in readings where r.time >= start {
-            if let v = r.fiveHour { out.append(Point(id: "5-\(r.time.timeIntervalSince1970)", time: r.time, value: v, series: "5 小时")) }
-            if let v = r.sevenDay { out.append(Point(id: "7-\(r.time.timeIntervalSince1970)", time: r.time, value: v, series: "7 天")) }
-        }
-        return out
-    }
-
-    /// From the first reading when the recorder has less than 7 days, so a young history is not squeezed to the right.
-    private var start: Date {
-        let week = Date().addingTimeInterval(-7 * 86400)
-        return max(week, points.map(\.time).min() ?? week)
-    }
-
-    private var span: String {
-        let days = -start.timeIntervalSinceNow / 86400
-        if days >= 6.9 { return "近 7 天" }
-        return days < 1 ? "近 \(max(1, Int(days * 24))) 小时" : "近 \(Int(days.rounded())) 天"
-    }
-
-    var body: some View {
-        let points = points
-        VStack(spacing: 6) {
-            if points.isEmpty {
-                Text("服务器记录器还没有这个账号近 7 天的读数").font(.footnote).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 60)
-            } else {
-                Chart(points) { p in
-                    LineMark(x: .value("时间", p.time), y: .value("额度", p.value), series: .value("窗口", p.series))
-                        .interpolationMethod(.stepEnd)
-                        .lineStyle(StrokeStyle(lineWidth: 1.6))
-                        .foregroundStyle(by: .value("窗口", p.series))
-                }
-                .chartForegroundStyleScale(["5 小时": Color.primary, "7 天": Color.primary.opacity(0.3)])
-                .chartLegend(.hidden)
-                .chartYScale(domain: 0...100)
-                .chartXScale(domain: start...Date())
-                .chartXAxis(.hidden)
-                .chartYAxis {
-                    AxisMarks(values: [0, 50, 100]) { _ in AxisGridLine().foregroundStyle(Color.primary.opacity(0.06)) }
-                }
-                .frame(height: 84)
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $ask.signingIn) { LoginSheet() }
+            .sheet(item: $ask.exported) { ShareSheet(items: [$0.url]).ignoresSafeArea() }
+            .alert("清理检测用的分组和 Key？", isPresented: $ask.cleanup) {
+                Button("清理", role: .destructive) { Task { await CheckStore.shared.removeServerKeys() } }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("会删除服务器上名字以 \(AdminStore.prefix) 开头的分组和你名下同名的 Key，并把这些 Key 从这里去掉。检测记录和标记不受影响，下次检测会重新开通。")
             }
-            HStack(spacing: 12) {
-                legend("5 小时", Color.primary)
-                legend("7 天", Color.primary.opacity(0.3))
-                Spacer()
-                Text(span)
+            .alert("从服务器删除「\(ask.delete?.label ?? "")」？",
+                   isPresented: Binding(get: { ask.delete != nil }, set: { if !$0 { ask.delete = nil } }), presenting: ask.delete) { account in
+                Button("删除", role: .destructive) { Task { await CheckStore.shared.deleteAccount(account) } }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("会在 \(API.site.host ?? "站点") 上删除这个上游账号，连同为检测它开的分组和 Key，并去掉这里的检测 Key。"
+                     + "用户将不再经它请求，删除后不能恢复。检测记录和标记保留。")
             }
-            .font(.caption2).foregroundStyle(.secondary)
-        }
-        .padding(.vertical, 6)
-    }
-
-    private func legend(_ name: String, _ color: Color) -> some View {
-        HStack(spacing: 4) { Capsule().fill(color).frame(width: 12, height: 2); Text(name) }
+            .alert(ask.forget.count == 1 ? "彻底删除「\(ask.forget[0].label)」的记录？" : "彻底删除 \(ask.forget.count) 个已移除账号的记录？",
+                   isPresented: Binding(get: { !ask.forget.isEmpty }, set: { if !$0 { ask.forget = [] } }), presenting: ask.forget) { accounts in
+                Button("删除", role: .destructive) {
+                    let names = accounts.map(\.name)
+                    SiteNav.shared.close(names)
+                    Task { await CheckStore.shared.forget(names) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("会删掉服务器上为它留着的检测 Key、Ciallo 记录、指纹记录和标记，泳道图里也不再有它。")
+            }
     }
 }
 
-// MARK: Users
-
-struct UsersView: View {
-    @Binding var tab: Tab
-    @State private var store = Store.shared
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Picker("范围", selection: $store.rankDays) {
-                        Text("今日").tag(1); Text("7 天").tag(7); Text("30 天").tag(30)
-                    }
-                    .pickerStyle(.segmented)
-                    .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-                }
-                Section {
-                    ForEach(store.ranking) { user in
-                        HStack {
-                            Text(user.name).lineLimit(1)
-                            Spacer()
-                            Text("\(user.requests) 次 · ").foregroundStyle(.secondary).monospacedDigit()
-                                + Text(Format.money(user.cost)).fontWeight(.semibold).monospacedDigit()
-                        }
-                    }
-                    if store.ranking.isEmpty { Text("这段时间没有人用").foregroundStyle(.secondary) }
-                } header: {
-                    Text(totals).textCase(nil)
-                }
-                Section {
-                    ForEach(store.recent.prefix(5)) { RequestCell(row: $0) }
-                    Button("全部请求") { tab = .requests }
-                } header: { Text("最近请求") }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("用户")
-            .refreshable { await store.refresh() }
-        }
-    }
-
-    private var totals: String {
-        let cost = store.ranking.reduce(0) { $0 + $1.cost }, count = store.ranking.reduce(0) { $0 + $1.requests }
-        return "\(store.ranking.count) 个用户 · \(count) 次请求 · \(Format.money(cost))"
-    }
+extension View {
+    func siteQuestions() -> some View { modifier(SiteQuestions()) }
 }
 
-struct RequestsView: View {
-    @State private var store = Store.shared
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(store.recent) { RequestCell(row: $0) }
-            }
-            .listStyle(.insetGrouped)
-            .overlay { if store.recent.isEmpty, !store.loading { ContentUnavailableView("还没有请求", systemImage: "list.bullet") } }
-            .navigationTitle("最近请求")
-            .refreshable { await store.refresh() }
-        }
-    }
+private struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-struct RequestCell: View {
-    let row: RequestRow
+// MARK: Sign in
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 8) {
-                Text(row.user).fontWeight(.semibold).lineLimit(1)
-                Text(row.model).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 4)
-                Text(Format.money(row.cost)).monospacedDigit()
-            }
-            Text(detail).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-        }
-    }
-
-    private var detail: String {
-        var parts = [Format.time(row.at), "\(Format.tokens(row.input)) → \(Format.tokens(row.output))"]
-        if let account = Store.shared.account(row.accountID) { parts.append(account.title) }
-        return parts.joined(separator: " · ")
-    }
-}
-
-// MARK: Sign-in
-
-struct LoginView: View {
-    @State private var store = Store.shared
-    @State private var account = ""
+/// The site admin's sign-in, in the same ink card as the Mac app's.
+struct LoginSheet: View {
+    @State private var email = ""
     @State private var password = ""
     @State private var code = ""
     @State private var tempToken: String?
-    @State private var working = false
-    @State private var problem: String?
+    @State private var busy = false
+    @State private var error: String?
+    @FocusState private var focus: Field?
+    @Environment(\.dismiss) private var dismiss
+
+    private enum Field { case email, password, code }
+
+    private var ready: Bool {
+        tempToken != nil ? code.trimmingCharacters(in: .whitespaces).count == 6 : !email.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty
+    }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    if tempToken == nil {
-                        TextField("邮箱或用户名", text: $account)
-                            .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        SecureField("密码", text: $password).textContentType(.password)
-                    } else {
-                        TextField("两步验证码", text: $code).keyboardType(.numberPad).textContentType(.oneTimeCode)
-                    }
-                } header: {
-                    Text("用 \(API.site.host ?? "站点") 的管理员账号登录").textCase(nil)
-                } footer: {
-                    if let problem = problem ?? store.note { Text(problem).foregroundStyle(Palette.alarm) }
+        VStack(alignment: .leading, spacing: 0) {
+            Text(API.site.host ?? "站点").font(.site(11)).foregroundStyle(Palette.inkMuted)
+            Text(tempToken != nil ? "两步验证" : "管理员登录").font(.site(16, .semibold)).padding(.top, 3)
+            if tempToken == nil {
+                field("用户名") {
+                    TextField("", text: $email)
+                        .textContentType(.username).keyboardType(.asciiCapable)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .focused($focus, equals: .email).submitLabel(.next)
+                        .onSubmit { focus = .password }
                 }
-                Section {
-                    Button {
-                        submit()
-                    } label: {
-                        HStack { Spacer(); if working { ProgressView() } else { Text(tempToken == nil ? "登录" : "验证").fontWeight(.semibold) }; Spacer() }
-                    }
-                    .disabled(working || (tempToken == nil ? account.isEmpty || password.isEmpty : code.count < 6))
-                    if tempToken != nil { Button("返回") { tempToken = nil; code = "" } }
+                field("密码") {
+                    SecureField("", text: $password)
+                        .textContentType(.password)
+                        .focused($focus, equals: .password).submitLabel(.go)
+                        .onSubmit(submit)
+                }
+            } else {
+                field("验证码") {
+                    TextField("", text: $code)
+                        .keyboardType(.numberPad).textContentType(.oneTimeCode)
+                        .focused($focus, equals: .code)
+                        .onChange(of: code) { _, new in if new.count == 6 { submit() } }
                 }
             }
-            .navigationTitle("切号")
+            if let error {
+                Text(error).font(.site(11.5)).foregroundStyle(Palette.alarm).padding(.top, 12)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 18) {
+                if busy { ProgressView().tint(Palette.inkText) }
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.plain).font(.site(12.5)).foregroundStyle(Palette.inkMuted)
+                Button(action: submit) {
+                    Text("登录")
+                        .font(.site(12.5, .semibold)).foregroundStyle(Palette.ink)
+                        .padding(.horizontal, 20).padding(.vertical, 8)
+                        .background(Capsule().fill(Palette.inkText))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!ready || busy)
+                .opacity(!ready || busy ? 0.4 : 1)
+            }
+            .padding(.top, 24)
+            Spacer(minLength: 0)
         }
+        .foregroundStyle(Palette.inkText)
+        .tint(Palette.inkText)
+        .padding(.horizontal, 24).padding(.top, 26)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .presentationBackground(Palette.ink)
+        .presentationDetents([.height(tempToken == nil ? 330 : 270)])
+        .presentationCornerRadius(22)
+        .animation(.snappy(duration: 0.22), value: tempToken)
+        .animation(.snappy(duration: 0.22), value: error)
+        .onAppear { focus = .email }
+    }
+
+    private func field<Input: View>(_ label: String, @ViewBuilder input: () -> Input) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.site(11)).foregroundStyle(Palette.inkMuted)
+            input()
+                .font(.site(13.5))
+                .frame(minHeight: 26)
+            Rectangle().fill(Palette.inkText.opacity(0.18)).frame(height: 1)
+        }
+        .padding(.top, 16)
     }
 
     private func submit() {
-        working = true; problem = nil
+        guard ready, !busy else { return }
+        busy = true; error = nil
         Task {
-            let step = if let tempToken { await store.signIn(tempToken: tempToken, code: code) }
-                       else { await store.signIn(account: account, password: password) }
-            working = false
+            defer { busy = false }
+            let step = if let tempToken { await AdminStore.shared.signIn(tempToken: tempToken, code: code) }
+                       else { await AdminStore.shared.signIn(account: email, password: password) }
             switch step {
-            case .done: password = ""; code = ""; tempToken = nil
-            case .needsCode(let temp): tempToken = temp
-            case .failed(let message): problem = message
+            case .done: dismiss()
+            case .needsCode(let temp): tempToken = temp; focus = .code
+            case .failed(let message): error = message
             }
         }
     }
@@ -471,63 +337,63 @@ struct LoginView: View {
 
 // MARK: Look
 
+/// The phone draws the Mac app's sizes one step larger: it is held closer, but 10.5pt is still small on it.
+/// Fonts, cells and buttons grow by this; the spacing around them stays the Mac app's.
+let zoom: CGFloat = 1.1
+
+extension Font {
+    static func site(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size * zoom, weight: weight) }
+}
+
+/// The Mac app's colours, light and dark.
 enum Palette {
-    static let warn = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(rgb: 0xF5A04A) : UIColor(rgb: 0xE07B14) })
-    static let alarm = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(rgb: 0xFF6A5C) : UIColor(rgb: 0xE5484D) })
-
-    /// Orange from 80%, red from 95%.
-    static func heat(_ pct: Double) -> Color { pct >= 95 ? alarm : pct >= 80 ? warn : .primary }
+    static let window = Color(light: 0xECECEE, dark: 0x1B1B1D)
+    static let ink = Color(light: 0x0E0F12, dark: 0xF2F2F4)
+    static let inkText = Color(light: 0xF3F4F6, dark: 0x111214)
+    static let inkMuted = Color(light: 0x9BA0AA, dark: 0x6E727A)
+    static let back = Color(light: 0xFFFFFF, dark: 0x2A2A2D)
+    static let backDeep = Color(light: 0xF6F6F7, dark: 0x242427)
+    static let link = Color(light: 0x2F6BFF, dark: 0x5B8CFF)
+    static let warn = Color(light: 0xF08A24, dark: 0xF5A04A)
+    static let alarm = Color(light: 0xE5484D, dark: 0xFF6A5C)
 }
 
-extension UIColor {
-    convenience init(rgb: Int) {
-        self.init(red: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255, blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+extension Color {
+    init(light: UInt32, dark: UInt32) {
+        func ui(_ hex: UInt32) -> UIColor {
+            UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+        }
+        self.init(uiColor: UIColor { $0.userInterfaceStyle == .dark ? ui(dark) : ui(light) })
     }
 }
 
-enum Format {
-    private static let zh = Locale(identifier: "zh_Hans_CN")
+/// What the last action left to say, shown briefly at the bottom.
+@MainActor var siteMessage: String? { CheckStore.shared.message ?? AdminStore.shared.message }
 
-    static func percent(_ value: Double) -> String { "\(Int(value.rounded()))%" }
+struct Toast: View {
+    let message: String?
+    @State private var shown: String?
 
-    static func money(_ value: Double) -> String {
-        value != 0 && abs(value) < 1 ? String(format: "$%.3f", value) : String(format: "$%.2f", value)
-    }
-
-    static func tokens(_ value: Int) -> String {
-        switch value {
-        case 1_000_000...: String(format: "%.1fM", Double(value) / 1_000_000)
-        case 1_000...: String(format: "%.1fk", Double(value) / 1_000)
-        default: String(value)
+    var body: some View {
+        Group {
+            if let shown {
+                Text(shown)
+                    .font(.site(12))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+                    .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                    .padding(.horizontal, 20).padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { self.shown = nil } }
+            }
         }
-    }
-
-    static func clock(_ date: Date) -> String { formatted(date, "HH:mm") }
-    static func time(_ date: Date) -> String {
-        Calendar.current.isDateInToday(date) ? formatted(date, "HH:mm:ss") : formatted(date, "M/d HH:mm")
-    }
-    static func day(_ date: Date) -> String { formatted(date, "M 月 d 日") }
-
-    /// Within a day: how long until; later: the weekday and time.
-    static func reset(_ date: Date) -> String {
-        let left = date.timeIntervalSinceNow
-        if left < 86400 {
-            let minutes = Int(left / 60)
-            return String(format: "%d:%02d 后重置", minutes / 60, minutes % 60)
+        .task(id: message) {
+            guard let message else { withAnimation(.easeIn(duration: 0.25)) { shown = nil }; return }
+            withAnimation(.easeOut(duration: 0.2)) { shown = message }
+            try? await Task.sleep(for: .seconds(6))
+            withAnimation(.easeIn(duration: 0.25)) { if shown == message { shown = nil } }
         }
-        return formatted(date, "EEE HH:mm") + " 重置"
-    }
-
-    static func ago(_ date: Date) -> String {
-        let seconds = -date.timeIntervalSinceNow
-        if seconds < 60 { return "刚刚" }
-        if seconds < 3600 { return "\(Int(seconds / 60)) 分钟前" }
-        if seconds < 86400 { return "\(Int(seconds / 3600)) 小时前" }
-        return "\(Int(seconds / 86400)) 天前"
-    }
-
-    private static func formatted(_ date: Date, _ format: String) -> String {
-        let f = DateFormatter(); f.locale = zh; f.dateFormat = format
-        return f.string(from: date)
     }
 }
