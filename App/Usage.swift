@@ -147,17 +147,30 @@ enum Prices {
         return [:]
     }
 
-    static func refresh() async {
+    nonisolated(unsafe) private static var lastTry: Date?
+
+    /// Downloads a fresh copy once the saved one is a day old — or an hour old when `missing`: a model in use has no
+    /// price yet, and LiteLLM usually adds a new model within hours. Tries at most once an hour either way, so a
+    /// failing download or a model LiteLLM still lacks doesn't fetch the catalog every minute. True if downloaded.
+    @discardableResult
+    static func refresh(missing: Bool = false) async -> Bool {
         let file = Disk.url("prices.json")
         if let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-           Date().timeIntervalSince(date) < 86_400 { return }
+           Date().timeIntervalSince(date) < (missing ? 3_600 : 86_400) { return false }
+        let tooSoon = lock.withLock {
+            if let lastTry, Date().timeIntervalSince(lastTry) < 3_600 { return true }
+            lastTry = Date()
+            return false
+        }
+        if tooSoon { return false }
         guard let (data, response) = try? await URLSession.shared.data(from: source),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+              let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         let kept = keep(all)
-        guard kept.count > 20, let out = try? JSONEncoder().encode(kept) else { return }
+        guard kept.count > 20, let out = try? JSONEncoder().encode(kept) else { return false }
         try? out.write(to: file, options: .atomic)
         lock.withLock { table = kept }
+        return true
     }
 
     private static let suffixes = ["_cost", "_token", "_tokens", "_priority", "_ultrafast", "_1hr"]
@@ -268,7 +281,11 @@ enum CodexTokenUsage {
         return f
     }()
 
-    struct Scan { var cost: [String: [String: Double]] = [:]; var models: [String: ModelDays] = [:] }
+    struct Scan {
+        var cost: [String: [String: Double]] = [:]; var models: [String: ModelDays] = [:]
+        /// Use from the last week still waits for a price.
+        var missingPrice = false
+    }
 
     /// account id → day → USD, and account id → day → model → tokens.
     static func scan(signedIn: String?) -> Scan {
@@ -277,6 +294,7 @@ enum CodexTokenUsage {
         let accounts = stateDB(home).map(threadAccounts(db:)) ?? [:]
         var result = Scan()
         var live = Set<String>()
+        let lastWeek = UsageStore.dayKey(Date().addingTimeInterval(-7 * 86_400))
         // Codex compresses older rollouts to .jsonl.zst. Each rollout once, by its path without .zst; the active
         // sessions/ copy wins over archived_sessions/, and a plain .jsonl over a compressed one.
         var chosen: [String: URL] = [:]
@@ -319,6 +337,7 @@ enum CodexTokenUsage {
                 }
                 progress.size = size
                 pricePending(&progress)
+                if progress.pending?.keys.contains(where: { $0 >= lastWeek }) == true { result.missingPrice = true }
                 cache.files[url.path] = progress
                 live.insert(url.path)
                 let plainPath = compressed ? String(url.path.dropLast(4)) : url.path
@@ -1044,14 +1063,16 @@ final class UsageStore {
         Disk.write(trails, "balance-trails.json")
     }
 
-    private var pricesFetch: Task<Void, Never>?
-    /// Both scans ask; one download serves them.
-    private func freshPrices() async {
+    private var pricesFetch: Task<Bool, Never>?
+    /// All scans ask; one download serves them. True if a new copy came in.
+    @discardableResult
+    private func freshPrices(missing: Bool = false) async -> Bool {
         if let pricesFetch { return await pricesFetch.value }
-        let fetch = Task { await Prices.refresh() }
+        let fetch = Task { await Prices.refresh(missing: missing) }
         pricesFetch = fetch
-        await fetch.value
+        let downloaded = await fetch.value
         pricesFetch = nil
+        return downloaded
     }
 
     func refreshAccounts() async {
@@ -1060,7 +1081,11 @@ final class UsageStore {
         // Files with no thread record count for the account signed in to Codex now.
         let signedIn = CodexFiles.authData().flatMap(CodexLogin.init(data:))?.accountID
         await freshPrices()
-        let scan = await Task.detached(priority: .utility) { CodexTokenUsage.scan(signedIn: signedIn) }.value
+        var scan = await Task.detached(priority: .utility) { CodexTokenUsage.scan(signedIn: signedIn) }.value
+        // A model with no price yet: look for one now instead of when the saved prices turn a day old.
+        if scan.missingPrice, await freshPrices(missing: true) {
+            scan = await Task.detached(priority: .utility) { CodexTokenUsage.scan(signedIn: signedIn) }.value
+        }
         accountTokens = scan.cost
         codexModels = scan.models
         scanning = false
