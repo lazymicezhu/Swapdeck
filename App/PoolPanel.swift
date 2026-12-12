@@ -137,7 +137,7 @@ private struct PoolBar: View {
     }
 }
 
-/// $85.1 / $104.1 ━━━━━━━━━━━  +$13.7   1 小时 35 分后 · b43669403
+/// $85.1 / $104.1 ━━━━━━━━━━━  +$13.7   1 小时 35 分后
 private struct RefreshLine: View {
     let refresh: PoolState.Refresh
     let total: Double
@@ -151,15 +151,16 @@ private struct RefreshLine: View {
             .frame(width: 118, alignment: .leading)
             PoolBar(fraction: total > 0 ? refresh.after / total : 0)
             Text("+" + PoolText.money(refresh.gain)).fontWeight(.semibold).frame(width: 58, alignment: .trailing)
-            Text("\(PoolText.left(refresh.at)) · \(refresh.name)").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                .frame(width: 190, alignment: .trailing)
+            Text(PoolText.left(refresh.at)).foregroundStyle(.secondary).lineLimit(1)
+                .frame(width: 100, alignment: .trailing)
         }
         .font(.system(size: 12)).monospacedDigit()
     }
 }
 
 /// What the whole server cost: 日 is one calendar day by hour, 周 and 月 the last 7 or 30 days by day with today
-/// last. ‹ › step back and forth a day at a time, as far back as the first hour with any use.
+/// last. ‹ › step back and forth a day at a time, as far back as the first hour with any use. The scale stays put while
+/// stepping: it comes from all the hours (日) or days (周 / 月) read, not from the ones shown.
 private struct PoolChart: View {
     let hourly: [Date: Double]
     @State private var span: Span = .day
@@ -193,7 +194,7 @@ private struct PoolChart: View {
         let shown = all.filter { $0.start >= start && $0.start < end }
         // One point past each edge, so the line runs on to the edge while sliding.
         let drawn = all.filter { $0.center >= start.addingTimeInterval(-unit) && $0.center <= end.addingTimeInterval(unit) }
-        let top = Self.niceTop(shown.map(\.cost).max() ?? 0)
+        let top = Self.scaleTop(all, hourly: span == .day)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top) {
@@ -208,7 +209,6 @@ private struct PoolChart: View {
                 .monospacedDigit()
                 Spacer(minLength: 8)
                 HStack(spacing: 12) {
-                    Text(range(start: max(start, first), end: end, step: step)).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                     ForEach(Span.allCases) { s in
                         Button(s.rawValue) {
                             span = s; back = 0
@@ -222,6 +222,8 @@ private struct PoolChart: View {
             chart(drawn: drawn, shown: shown, start: start, end: end, top: top, today: today)
             HStack(spacing: 12) {
                 stepButton("chevron.left", disabled: step >= limit) { back = min(limit, step + 1) }
+                Text(range(start: max(start, first), end: end, step: step)).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                    .frame(minWidth: 96)
                 stepButton("chevron.right", disabled: step <= 0) { back = max(0, step - 1) }
             }
             .frame(maxWidth: .infinity)
@@ -234,17 +236,27 @@ private struct PoolChart: View {
     private func chart(drawn: [Point], shown: [Point], start: Date, end: Date, top: Double, today: Date) -> some View {
         Chart {
             ForEach(drawn) { p in
-                AreaMark(x: .value("时间", p.center), y: .value("$", min(p.cost, top * 1.2)))
+                AreaMark(x: .value("时间", p.center), y: .value("$", min(p.cost, top)))
                     .foregroundStyle(Palette.link.opacity(0.08))
-                LineMark(x: .value("时间", p.center), y: .value("$", min(p.cost, top * 1.2)))
+                LineMark(x: .value("时间", p.center), y: .value("$", min(p.cost, top)))
                     .foregroundStyle(Palette.link).lineStyle(StrokeStyle(lineWidth: 1.8, lineJoin: .round))
-                PointMark(x: .value("时间", p.center), y: .value("$", min(p.cost, top * 1.2)))
-                    .foregroundStyle(Palette.link).symbolSize(14)
+                // Past the top: held at the top edge as a hollow ring; the real figure shows on hover.
+                if p.cost > top {
+                    PointMark(x: .value("时间", p.center), y: .value("$", top))
+                        .symbol {
+                            Circle().strokeBorder(Palette.link, lineWidth: 1.4).background(Circle().fill(Palette.back))
+                                .frame(width: 7, height: 7)
+                        }
+                } else {
+                    PointMark(x: .value("时间", p.center), y: .value("$", p.cost))
+                        .foregroundStyle(Palette.link).symbolSize(14)
+                }
             }
         }
         .chartXScale(domain: start...end)
         .chartYScale(domain: 0...top)
-        .chartPlotStyle { $0.clipped() }
+        // Cut at the sides (points past the edges while sliding), not at the top, where a ring sits on the edge.
+        .chartPlotStyle { $0.clipShape(SideClip()) }
         .chartXAxis {
             AxisMarks(values: ticks(start: start, end: end, today: today)) { value in
                 AxisGridLine().foregroundStyle(Color.primary.opacity(0.05))
@@ -355,10 +367,24 @@ private struct PoolChart: View {
         return "\(f(p.start))–\(f(p.start.addingTimeInterval(3600)))"
     }
 
+    /// The top of the scale for every page of a span. 日: the 99th-percentile hour that had any use, so one freak hour
+    /// doesn't flatten every day; 周 / 月: the dearest day. Both rounded up.
+    static func scaleTop(_ all: [Point], hourly: Bool) -> Double {
+        guard hourly else { return niceTop(all.map(\.cost).max() ?? 0) }
+        let busy = all.map(\.cost).filter { $0 > 0 }.sorted()
+        guard !busy.isEmpty else { return niceTop(0) }
+        return niceTop(busy[Int((Double(busy.count - 1) * 0.99).rounded())])
+    }
+
     static func niceTop(_ value: Double) -> Double {
         let step: Double = value > 100 ? 50 : value > 40 ? 20 : value > 20 ? 10 : value > 5 ? 5 : 1
         return max(step, (value / step).rounded(.up) * step)
     }
+}
+
+/// The plot's frame, but open 8 points above and below.
+private struct SideClip: Shape {
+    func path(in rect: CGRect) -> Path { Path(rect.insetBy(dx: 0, dy: -8)) }
 }
 
 /// Over the chart, the hour or day under the pointer: a dashed line, a dot, and above the plot what it cost.
@@ -383,7 +409,7 @@ private struct PoolHover: View {
         let hover = hovered.flatMap { h in shown.min { abs($0.center.timeIntervalSince(h)) < abs($1.center.timeIntervalSince(h)) } }
         let mark = hover.flatMap { h in
             proxy.position(forX: h.center).flatMap { x in
-                proxy.position(forY: min(h.cost, top * 1.2)).map { (point: h, x: plot.minX + x, y: plot.minY + $0) }
+                proxy.position(forY: min(h.cost, top)).map { (point: h, x: plot.minX + x, y: plot.minY + $0) }
             }
         }
         // Overlays, so the label sticking out above the plot does not move the line and the dot.
