@@ -402,6 +402,7 @@ class Jobs:
         self.exits = exits
         self.setup = setup
         self.fingerprint_turn = threading.Lock()      # 拿着它的那一个指纹检测在跑
+        self.ciallo_turn = threading.Lock()           # 拿着它的那一个 Ciallo 检测在跑
 
     def get(self, job_id):
         with self.lock:
@@ -475,22 +476,23 @@ class Jobs:
         if job.stopping:
             return 0, ""
         args = ["--events"] + [str(configured[n]) for n in chosen]
-        if not fingerprint:
-            return self.launch(job, args, False, extra)
-        # 指纹检测一次只跑一个：一次的内存峰值有两百多 MB，同时跑几个会超过服务的内存上限。后来的排队等。
+        # 同一种检测一次只跑一个，后来的排队等。指纹：一次的内存峰值有两百多 MB，同时跑几个会超过服务的内存上限；
+        # Ciallo：一起打上游像突发流量，结果也不好比，脚本里每个账号也是一个接一个测。
+        turn = self.fingerprint_turn if fingerprint else self.ciallo_turn
         told = False
-        while not self.fingerprint_turn.acquire(timeout=1):
+        while not turn.acquire(timeout=1):
             if job.stopping:
                 return 0, ""
             if not told:
                 told = True
-                job.emit({"type": "note", "message": "服务器上有别的指纹检测在跑，这一次排在它后面。"})
+                job.emit({"type": "queued", "names": chosen})
+                job.emit({"type": "note", "message": f"服务器上有别的{'指纹' if fingerprint else ' Ciallo '}检测在跑，这一次排在它后面。"})
         try:
             if job.stopping:
                 return 0, ""
-            return self.launch(job, args, True, extra)
+            return self.launch(job, args, fingerprint, extra)
         finally:
-            self.fingerprint_turn.release()
+            turn.release()
 
     def launch(self, job, args, fingerprint, extra):
         process = subprocess.Popen(command(args, fingerprint),

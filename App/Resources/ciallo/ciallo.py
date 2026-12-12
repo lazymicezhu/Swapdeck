@@ -35,7 +35,6 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -70,11 +69,12 @@ def auto_mark(record):
 
 
 def is_quota_error(record):
-    """sub2api 单号分组额度耗尽时返回 HTTP 503 Service temporarily unavailable，不属于账号异常。"""
+    """sub2api 单号分组额度耗尽时返回 HTTP 503 Service temporarily unavailable，不属于账号异常。
+    只认这句话（或 No available accounts），不按状态码：上游自己的 503（server_is_overloaded 等）是账号真被拒了。"""
     if record.get("ok"):
         return False
     err = str(record.get("error") or "").lower()
-    return record.get("status") == 503 or "service temporarily unavailable" in err
+    return "service temporarily unavailable" in err or "no available accounts" in err
 
 PROMPT = "Ciallo"
 DATE_PLACEHOLDER = "{{CURRENT_DATE}}"
@@ -563,49 +563,27 @@ def run_test(cfg, index, emit=None):
 
 
 def run_all(cfg, indexes, emit=None):
+    """按顺序一个一个检测（不并发）。每测完一个就写进历史，中途停掉时已测完的不会丢。"""
     run_at = datetime.datetime.now().astimezone()
-    results = {}
-    threads = []
-    lock = threading.Lock()
-
-    def emitter(i):
-        if emit is None:
-            return None
-
-        def send(event):
-            event["index"] = i
-            with lock:
-                emit(event)
-
-        return send
-
     stamp = run_at.isoformat(timespec="seconds")
-
-    def work(i):
-        send = emitter(i)
-        record = run_test(cfg, i, send)
-        results[i] = record
-        mark = auto_mark(record)
-        if mark:
-            with lock:
-                set_mark(stamp, record["account"], mark)
-        if send:
-            send({"type": "result", "record": dict(record, time=stamp, mark=mark)})
-
-    for i in indexes:
-        t = threading.Thread(target=work, args=(i,))
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
     records = []
     for i in indexes:
-        record = {"time": run_at.isoformat(timespec="seconds")}
-        record.update(results[i])
+        send = None
+        if emit is not None:
+            def send(event, i=i):
+                event["index"] = i
+                emit(event)
+            send({"type": "begin"})
+        record = {"time": stamp}
+        record.update(run_test(cfg, i, send))
         records.append(record)
-    with HISTORY_PATH.open("a", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        with HISTORY_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        mark = auto_mark(record)
+        if mark:
+            set_mark(stamp, record["account"], mark)
+        if send:
+            send({"type": "result", "record": dict(record, mark=mark)})
     return run_at, records
 
 

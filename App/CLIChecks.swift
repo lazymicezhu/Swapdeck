@@ -71,11 +71,8 @@ final class CLICheckStore {
     func records(for line: CLILine) -> [FingerprintRecord] { records.filter { $0.account == line.key } }
     func latest(_ line: CLILine) -> FingerprintRecord? { records.last { $0.account == line.key } }
     func ciallos(for line: CLILine) -> [CheckRecord] { cialloRecords.filter { $0.account == line.key } }
-    /// The newest Ciallo that says something about the line: one refused for quota does not replace it, as on 站点.
-    func latestCiallo(_ line: CLILine) -> CheckRecord? {
-        let mine = ciallos(for: line)
-        return mine.last { !$0.quota } ?? mine.last
-    }
+    /// The newest Ciallo, failed or not, as on 站点.
+    func latestCiallo(_ line: CLILine) -> CheckRecord? { ciallos(for: line).last }
 
     func model(_ line: CLILine) -> String { line.tool == .claude ? Self.claudeModel : Self.codexModel }
 

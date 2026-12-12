@@ -858,7 +858,7 @@ struct CheckReply: View {
         let live = checks.live[account.name] ?? CheckLive()
         let record = checks.latest[account.name]
         let failure: String? = live.running ? nil
-            : live.error ?? (record?.ok == false ? (record?.quota == true ? "分组额度用尽（503），不代表账号有问题。" : record?.error ?? "请求失败") : nil)
+            : live.error ?? (record?.ok == false ? (record?.quota == true ? "分组额度用尽，不代表账号有问题。" : record?.error ?? "请求失败") : nil)
         let text = live.running ? (live.reply.isEmpty ? live.phaseText + "…" : live.reply) : failure ?? record?.reply ?? ""
         if live.running || failure != nil || record != nil {
             VStack(alignment: .leading, spacing: 10) {

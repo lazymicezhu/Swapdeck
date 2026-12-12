@@ -74,8 +74,12 @@ struct CheckRecord: Decodable, Identifiable, Hashable {
         return "\(timezone) · \(exit_ip)" + (exit_place.map { "（\($0)）" } ?? "")
     }
     var date: Date? { AdminStore.date(time) }
-    /// The one-account group ran out of quota (503): says nothing about the account.
-    var quota: Bool { !ok && (status == 503 || (error ?? "").lowercased().contains("service temporarily unavailable")) }
+    /// The one-account group ran out of quota: says nothing about the account. Told by sub2api's own words, not the
+    /// status: the upstream's 503 (server_is_overloaded) is the account itself being turned away.
+    var quota: Bool {
+        guard !ok, let error = error?.lowercased() else { return false }
+        return error.contains("service temporarily unavailable") || error.contains("no available accounts")
+    }
 
     enum Verdict { case normal, abnormal, unmarked, quota, failed }
     var verdict: Verdict {
@@ -153,7 +157,7 @@ private struct KeyFile: Decodable { let accounts: [KeyEntry] }
 
 /// A check in progress, or the one just finished, for one account.
 struct CheckLive: Hashable {
-    enum Phase: Hashable { case idle, locating, connecting, waiting, thinking, replying }
+    enum Phase: Hashable { case idle, locating, queued, connecting, waiting, thinking, replying }
     struct Round: Hashable { var count = 0; var expected = 300; var done = false; var failed = false }
 
     var phase = Phase.idle
@@ -171,6 +175,7 @@ struct CheckLive: Hashable {
         switch phase {
         case .idle: return ""
         case .locating: return "查出口时区"
+        case .queued: return "排队中"
         case .connecting: return "连接中"
         case .waiting: return "等待响应"
         case .thinking: return "思考中"
@@ -262,10 +267,9 @@ final class CheckStore {
         model = bundle.model; effort = bundle.effort; fingerprintModel = bundle.fingerprint_model
         hasFingerprintEnv = bundle.fingerprint_ready ?? false
         installing = bundle.fingerprint_installing ?? false
-        // The newest check that says something about the account: one refused for quota does not replace it.
+        // The newest check, failed or not: a failure shows on the card rather than the last good reply.
         var newest: [String: CheckRecord] = [:]
-        for record in bundle.history where !record.quota { newest[record.account] = record }
-        for record in bundle.history where newest[record.account] == nil { newest[record.account] = record }
+        for record in bundle.history { newest[record.account] = record }
         latest = newest
         latestFingerprint = Dictionary(bundle.fingerprints.map { ($0.account, $0) }, uniquingKeysWith: { _, new in new })
         reindex()
@@ -434,6 +438,9 @@ final class CheckStore {
         let name = event["name"] as? String ?? ""
         switch type {
         case "note": say(event["message"] as? String)
+        case "queued":
+            // Another check of the same kind is running on the server; this one waits behind it.
+            for name in event["names"] as? [String] ?? [] where live[name]?.running == true { live[name]?.phase = .queued }
         case "preparing":
             waiting.remove(name)
             if let account = ids[name] ?? AdminStore.shared.accounts.first(where: { $0.name == name })?.id {
@@ -454,7 +461,8 @@ final class CheckStore {
             }
             runs[id]?.byIndex = byIndex
             if run.kind == .ciallo {
-                for name in byIndex.values where live[name]?.phase == .locating { live[name]?.phase = .connecting }
+                // Checked one after another: each waits here until its own "begin".
+                for name in byIndex.values where live[name]?.phase == .locating { live[name]?.phase = .queued }
             }
         case "fatal": runs[id]?.fatal = event["message"] as? String ?? "未知错误"
         case "exit": finish(id, event)
@@ -484,6 +492,7 @@ final class CheckStore {
     private func cialloEvent(_ event: [String: Any], names: [Int: String]) {
         guard let index = Sub2API.int(event["index"]), let name = names[index] else { return }
         switch event["type"] as? String ?? "" {
+        case "begin": live[name]?.phase = .connecting
         case "connected": live[name]?.phase = .waiting
         case "thinking": if live[name]?.phase != .replying { live[name]?.phase = .thinking }
         case "first_token":
@@ -502,7 +511,7 @@ final class CheckStore {
                     history.append(record)
                     reindex()
                 }
-                if !record.quota || latest[name] == nil { latest[name] = record }
+                latest[name] = record
             }
         default: break
         }
