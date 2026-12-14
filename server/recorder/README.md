@@ -26,6 +26,7 @@
 
 - `GET https://api.lazymicezhu.com/swapdeck/health`：不用登录，记录器最近 5 分钟有没有读到数据。
 - `GET https://api.lazymicezhu.com/swapdeck/history?since=<ISO 时间>`：带 sub2api 管理员的登录令牌（`Authorization: Bearer …`），返回 `since` 之后的记录和记录器状态。
+- `GET https://api.lazymicezhu.com/swapdeck/traffic`：同样要管理员令牌，原样返回 `server/traffic` 记下的各代理流量（`TRAFFIC_FILE`，默认 `/var/lib/proxy-traffic/state.json`）；服务器上没装流量统计时回 404。
 
 ## 更新记录器
 

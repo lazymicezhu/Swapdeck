@@ -116,6 +116,7 @@ private struct OverviewPane: View {
             if admin.signedIn {
                 figures.padding(.top, 24)
                 server.padding(.top, 26)
+                if admin.traffic != nil { ProxyTrafficPanel().padding(.top, 24) }
                 PoolPanel().padding(.top, 24)
             }
             if !all.isEmpty {

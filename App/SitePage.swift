@@ -231,10 +231,13 @@ struct SiteLead: View {
         } else if checks.busy {
             LeadButton(title: "停止", quiet: true, action: runner.stop)
         } else {
-            let none = !all.contains(where: \.checkable)
-            LeadButton(title: "全部检测", quiet: false) { runner.checkAll(all, .ciallo) }
+            // Only those in the ChatGPT group: 暂停接单 serves nobody, so its answer can wait for a check of its own.
+            // While the group is not known (nil) every account counts as serving, as the list itself does.
+            let serving = all.filter { $0.inService != false }
+            let none = !serving.contains(where: \.checkable)
+            LeadButton(title: "全部检测", quiet: false) { runner.checkAll(serving, .ciallo) }
                 .disabled(none).opacity(none ? 0.35 : 1)
-                .help("对每个 OpenAI 账号做一次 Ciallo 检测；还没有检测 Key 的会先在服务器上开通")
+                .help("对接单中的每个 OpenAI 账号做一次 Ciallo 检测（暂停接单的不测）；还没有检测 Key 的会先在服务器上开通")
         }
     }
 }

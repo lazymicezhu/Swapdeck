@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -I
+"""按代理统计流量（nftables 计数器，重启不清零）。
+
+  proxy-traffic            看各代理累计、今天、最近 7 天
+  proxy-traffic days [N]   按天列出最近 N 天（默认 14）
+  proxy-traffic apply      按 /etc/proxy-traffic/proxies.conf 重新加载计数规则
+  proxy-traffic save       把计数器增量累加进状态文件（定时器每 5 分钟跑）
+
+proxies.conf 每行：sub2api 代理编号|名字|IP|端口   （# 开头为注释）
+上传 = 发往该 IP:端口；下载 = 从该 IP:端口回来。日期按香港时间。
+状态文件（644）给切号的记录器读：/swapdeck/traffic。
+"""
+import json, os, subprocess, sys, tempfile
+from datetime import datetime, timedelta, timezone
+
+CONF = "/etc/proxy-traffic/proxies.conf"
+STATE = "/var/lib/proxy-traffic/state.json"
+TABLE = "proxy_traffic"
+HKT = timezone(timedelta(hours=8))
+
+
+def load_conf():
+    out = []
+    with open(CONF, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            pid, name, ip, port = [x.strip() for x in line.split("|")]
+            out.append({"id": int(pid), "name": name, "ip": ip, "port": int(port)})
+    return out
+
+
+def apply():
+    conf = load_conf()
+    lines = [f"table inet {TABLE}", f"delete table inet {TABLE}", f"table inet {TABLE} {{"]
+    for p in conf:
+        lines += [f"  counter p{p['id']}_up {{}}", f"  counter p{p['id']}_down {{}}"]
+    rules = []
+    for p in conf:
+        rules.append(f"    ip daddr {p['ip']} meta l4proto {{ tcp, udp }} th dport {p['port']} counter name p{p['id']}_up")
+        rules.append(f"    ip saddr {p['ip']} meta l4proto {{ tcp, udp }} th sport {p['port']} counter name p{p['id']}_down")
+    for hook in ("forward", "input", "output"):
+        lines.append(f"  chain {hook} {{ type filter hook {hook} priority -300; policy accept;")
+        lines += rules
+        lines.append("  }")
+    lines.append("}")
+    subprocess.run(["nft", "-f", "-"], input="\n".join(lines) + "\n", text=True, check=True)
+
+
+def read_counters():
+    r = subprocess.run(["nft", "-j", "list", "counters", "table", "inet", TABLE], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    cur = {}
+    for item in json.loads(r.stdout)["nftables"]:
+        c = item.get("counter")
+        if c:
+            cur[c["name"]] = c["bytes"]
+    return cur
+
+
+def boot_id():
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"version": 2, "boot_id": "", "last": {}, "total": {}, "daily": {}, "proxies": []}
+
+
+def write_state(st):
+    folder = os.path.dirname(STATE)
+    os.makedirs(folder, exist_ok=True)
+    os.chmod(folder, 0o755)
+    fd, tmp = tempfile.mkstemp(dir=folder)
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f, ensure_ascii=False)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def now_hkt():
+    return datetime.now(HKT)
+
+
+def save():
+    conf = load_conf()
+    cur = read_counters()
+    if cur is None:
+        return
+    st = load_state()
+    bid = boot_id()
+    if st["boot_id"] != bid:
+        st["last"] = {}
+        st["boot_id"] = bid
+    day = now_hkt().strftime("%Y-%m-%d")
+    daily = st["daily"].setdefault(day, {})
+    for p in conf:
+        pid = str(p["id"])
+        total = st["total"].setdefault(pid, {"up": 0, "down": 0})
+        today = daily.setdefault(pid, {"up": 0, "down": 0})
+        for d in ("up", "down"):
+            k = f"p{pid}_{d}"
+            now = cur.get(k, 0)
+            prev = st["last"].get(k, 0)
+            delta = now - prev if now >= prev else now
+            st["last"][k] = now
+            total[d] += delta
+            today[d] += delta
+    st["proxies"] = [{"id": p["id"], "name": p["name"], "address": f"{p['ip']}:{p['port']}"} for p in conf]
+    st["savedAt"] = now_hkt().isoformat(timespec="seconds")
+    st.setdefault("since", st["savedAt"])
+    write_state(st)
+
+
+def fmt(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024
+
+
+def show():
+    save()
+    st = load_state()
+    today = now_hkt().date()
+    week = [(today - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+    print(f"统计自 {st.get('since', '?')}\n")
+    print(f"{'代理':<26}{'':>4}{'累计':>12}{'今天':>12}{'最近7天':>12}")
+    for p in st["proxies"]:
+        pid = str(p["id"])
+        for d, zh in (("up", "上传"), ("down", "下载")):
+            t = st["total"].get(pid, {}).get(d, 0)
+            td = st["daily"].get(week[0], {}).get(pid, {}).get(d, 0)
+            w = sum(st["daily"].get(x, {}).get(pid, {}).get(d, 0) for x in week)
+            label = f"{p['id']} {p['name']}" if d == "up" else ""
+            print(f"{label:<26}{zh:>4}{fmt(t):>12}{fmt(td):>12}{fmt(w):>12}")
+
+
+def days(n):
+    save()
+    st = load_state()
+    today = now_hkt().date()
+    for i in range(n - 1, -1, -1):
+        day = (today - timedelta(days=i)).strftime("%Y-%m-%d")
+        dd = st["daily"].get(day)
+        if not dd:
+            continue
+        parts = [f"{p['id']} {p['name']} ↑{fmt(dd.get(str(p['id']), {}).get('up', 0))} ↓{fmt(dd.get(str(p['id']), {}).get('down', 0))}"
+                 for p in st["proxies"]]
+        print(day, "  ".join(parts))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
+    if cmd == "apply":
+        save()  # 先把旧计数记下，再重建表（重建后计数器归零）
+        apply()
+        st = load_state()
+        st["last"] = {}
+        st["boot_id"] = boot_id()
+        write_state(st)
+        save()
+    elif cmd == "save":
+        save()
+    elif cmd == "days":
+        days(int(sys.argv[2]) if len(sys.argv) > 2 else 14)
+    else:
+        show()
+
+
+if __name__ == "__main__":
+    main()

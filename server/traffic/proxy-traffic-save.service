@@ -1,0 +1,6 @@
+[Unit]
+Description=Save per-proxy traffic counters
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/proxy-traffic save

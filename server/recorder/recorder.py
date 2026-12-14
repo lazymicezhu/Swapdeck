@@ -12,11 +12,13 @@ server-usage-history.jsonl 一样的行（读数和上一条一样就不写）�
   DATA_DIR       历史放在哪；默认取 systemd 的 STATE_DIRECTORY
   LISTEN         接口监听地址，默认 127.0.0.1:8091
   INTERVAL       读数间隔秒数，默认 60
+  TRAFFIC_FILE   按代理统计的流量（server/traffic 的 proxy-traffic 写的），默认 /var/lib/proxy-traffic/state.json
 
 接口（经 Caddy 挂在 https://api.lazymicezhu.com/swapdeck/ 下）：
   GET /health                  不用登录：记录器是否在正常读数
   GET /history?since=<ISO 时间>  要带 sub2api 管理员的登录令牌（Authorization: Bearer …）：
                                since 之后的读数（不带 since 给最近 7 天），以及记录器的状态
+  GET /traffic                 同样要管理员令牌：每个代理每天和累计的上传 / 下载字节数（没装统计时 404）
 
 历史文件一直留着、只往后加。内存里只放最近 7 天：要的比这更早时，从文件里读了给。
 """
@@ -45,6 +47,7 @@ SEED_FILE = os.environ.get("SEED_FILE") or os.path.join(CREDS, "seed.jsonl")
 DATA_DIR = os.environ.get("DATA_DIR") or os.environ.get("STATE_DIRECTORY") or "."
 LISTEN = os.environ.get("LISTEN", "127.0.0.1:8091")
 INTERVAL = float(os.environ.get("INTERVAL", "60"))
+TRAFFIC_FILE = os.environ.get("TRAFFIC_FILE", "/var/lib/proxy-traffic/state.json")
 
 HISTORY = os.path.join(DATA_DIR, "server-usage-history.jsonl")
 KEPT = timedelta(days=7, hours=1)   # 内存里放多久（文件里一直留着）。多放 1 小时：手机时钟差一点时，要 7 天的不用去翻文件
@@ -451,6 +454,18 @@ def make_handler(history, state, auth):
                     return self.reply_history(state.snapshot(), lambda: lines)
                 upto = history.extent()       # 要的比内存里的早：从文件里读
                 return self.reply_history(state.snapshot(), lambda: history.stored(after, upto))
+            if url.path == "/traffic":
+                if not auth.admin(self.headers.get("Authorization")):
+                    return self.reply(401, {"error": "需要 sub2api 管理员登录"})
+                try:
+                    with open(TRAFFIC_FILE, encoding="utf-8") as f:
+                        saved = json.load(f)
+                except FileNotFoundError:
+                    return self.reply(404, {"error": "服务器上没有代理流量统计"})
+                except (OSError, ValueError) as e:
+                    return self.reply(500, {"error": f"读不了流量统计：{e}"})
+                # 只给切号要用的；计数器快照、boot_id 这些内部的不给
+                return self.reply(200, {key: saved.get(key) for key in ("since", "savedAt", "proxies", "total", "daily")})
             self.reply(404, {"error": "没有这个接口"})
 
         def reply_history(self, snap, rows):

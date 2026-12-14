@@ -141,6 +141,9 @@ final class AdminStore {
     /// What the whole server cost in each clock hour (the start of the hour), every group and key, over the last
     /// 90 days; empty until read. 号池's chart.
     private(set) var hourlyCost: [Date: Double] = [:]
+    /// Bytes to and from each proxy, from the server's counters (server/traffic) through the recorder; nil until
+    /// read, or when the server has no counters.
+    private(set) var traffic: ProxyTraffic?
     var rankDays = 1 { didSet { if rankDays != oldValue { Task { await loadUsers() } } } }
     private(set) var refreshing = false
     private(set) var refreshedAt: Date?
@@ -215,6 +218,7 @@ final class AdminStore {
         accessKey = Self.ownAccess; refreshKey = Self.ownRefresh
         signedIn = false; email = nil; userID = nil
         accounts = []; accountsRead = false; chatGPTGroupID = nil; overview = nil; ranking = []; usersNote = nil; recent = []; hourlyCost = [:]
+        traffic = nil
     }
 
     /// An authorized call; an expired access token is renewed once.
@@ -266,7 +270,9 @@ final class AdminStore {
             async let e: Void = loadHourlyCost()
             _ = await (a, b, c, d, e)
             // After the others, so a renewed token is the one it goes with.
-            await loadHistory()
+            async let f: Void = loadHistory()
+            async let g: Void = loadTraffic()
+            _ = await (f, g)
         } while again && signedIn
         // The checks live on the server too: read once signed in, if the page asked before that.
         if !CheckStore.shared.loaded { await CheckStore.shared.load() }
@@ -290,6 +296,14 @@ final class AdminStore {
         if reply.failures >= 3 {
             message = "服务器记录器已连续 \(reply.failures) 次没读到额度" + (reply.error.map { "：\($0)" } ?? "")
         }
+    }
+
+    /// The proxies' traffic. A failed read keeps what was read before.
+    private func loadTraffic() async {
+        guard let token = Secrets.get(accessKey),
+              let data = await Sub2API.recorder("traffic", token: token),
+              let reply = try? JSONDecoder().decode(ProxyTraffic.self, from: data) else { return }
+        traffic = reply
     }
 
     /// Finds the ChatGPT group by name, whatever its case. A failed read keeps what was found before.

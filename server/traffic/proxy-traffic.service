@@ -1,0 +1,12 @@
+[Unit]
+Description=Per-proxy traffic counters (nftables)
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/proxy-traffic apply
+ExecStop=/usr/local/sbin/proxy-traffic save
+
+[Install]
+WantedBy=multi-user.target
