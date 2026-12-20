@@ -15,9 +15,10 @@ struct AccountPage: View {
     init(name: String) { self.name = name }
 
     var body: some View {
+        let account = SiteAccount.named(name)
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if let account = SiteAccount.named(name) {
+                if let account {
                     content(account)
                 } else {
                     PageTitle(title: name, note: "这个账号已经不在列表里了")
@@ -25,7 +26,7 @@ struct AccountPage: View {
             }
             .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 44)
         }
-        .sitePage(SiteAccount.named(name)?.label ?? name)
+        .sitePage(account?.label ?? name)
     }
 
     @ViewBuilder private func content(_ account: SiteAccount) -> some View {
@@ -193,7 +194,7 @@ struct AccountPage: View {
     // MARK: 指纹
 
     @ViewBuilder private func fingerprint(_ account: SiteAccount, _ live: CheckLive) -> some View {
-        let records = Array(checks.fingerprints.filter { $0.account == account.name }.reversed())
+        let records = Array(checks.prints(for: account.name).reversed())
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "指纹", note: records.isEmpty ? nil : "\(records.count) 次") {
                 if !checks.hasFingerprintEnv {

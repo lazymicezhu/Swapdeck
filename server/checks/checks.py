@@ -45,6 +45,7 @@ SCRIPTS = Path(os.environ.get("SCRIPTS_DIR", "/opt/swapdeck-checks/ciallo"))
 DATA = Path(os.environ.get("DATA_DIR") or os.environ.get("STATE_DIRECTORY") or "/var/lib/swapdeck-checks")
 WORK = DATA / "ciallo"
 VENV_PYTHON = WORK / ".venv" / "bin" / "python"
+VENV_READY = WORK / ".venv" / ".ready"   # setup_fingerprint.sh 确认 import lmfpd 成功后才写
 CREDENTIALS = os.environ.get("CREDENTIALS_DIRECTORY")
 
 SCRIPT_FILES = ["ciallo.py", "fingerprint.py", "setup_fingerprint.sh", "codex_ciallo_context.json"]
@@ -87,8 +88,10 @@ def prepare():
         for name in SEED_FILES:
             source, target = Path(CREDENTIALS) / ("seed-" + name), WORK / name
             if source.exists() and not target.exists():
-                shutil.copyfile(source, target)
-                os.chmod(target, 0o600)
+                temp = target.with_name(name + ".tmp")
+                shutil.copyfile(source, temp)
+                os.chmod(temp, 0o600)
+                os.replace(temp, target)
                 log(f"已从 Mac 的数据导入 {name}")
     marker.touch()
 
@@ -143,10 +146,24 @@ class Setup:
         self.lock = threading.Lock()
         self.running = False
         self.error = None
+        self.probed = False       # 没有就绪标记的旧环境试过一次 import lmfpd 了
 
     @property
     def ready(self):
-        return VENV_PYTHON.exists()
+        if VENV_READY.exists():
+            return True
+        if self.running or self.probed or not VENV_PYTHON.exists():
+            return False
+        # 加标记之前装好的环境：能 import lmfpd 就补上标记
+        self.probed = True
+        try:
+            ok = subprocess.run([str(VENV_PYTHON), "-c", "import lmfpd"], capture_output=True, timeout=60,
+                                cwd=WORK, env=script_env()).returncode == 0
+        except Exception:
+            ok = False
+        if ok:
+            VENV_READY.touch()
+        return ok
 
     def start(self):
         with self.lock:
@@ -165,14 +182,16 @@ class Setup:
         except Exception as exc:
             error = str(exc)
         with self.lock:
-            self.running, self.error = False, error
+            self.running, self.error, self.probed = False, error, False
         log("指纹检测环境就绪" if error is None else f"指纹检测环境安装失败：{error}")
 
 
 # ---------- sub2api，用来访管理员的令牌 ----------
 
 class Failure(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status      # sub2api 回的 HTTP 状态码；没连上时是 None
 
 
 def admin_call(path, token, method=None, body=None, query=None, timeout=60):
@@ -197,7 +216,7 @@ def admin_call(path, token, method=None, body=None, query=None, timeout=60):
         payload = None
     if not 200 <= status < 300 or not isinstance(payload, dict) or payload.get("code", 0) != 0:
         message = payload.get("message") if isinstance(payload, dict) else None
-        raise Failure(message or ("登录已失效" if status == 401 else f"HTTP {status}"))
+        raise Failure(message or ("登录已失效" if status == 401 else f"HTTP {status}"), status)
     return payload.get("data")
 
 
@@ -360,7 +379,6 @@ class Job:
         self.id = uuid.uuid4().hex[:12]
         self.kind = kind
         self.names = names
-        self.started = time.time()
         self.ended = None
         self.events = []
         self.cond = threading.Condition()
@@ -573,8 +591,8 @@ class Auth:
                 me = admin_call("auth/me", token, timeout=15) or {}
                 allowed = me.get("role") == "admin"
             except Failure as exc:
-                if str(exc).startswith("连不上"):
-                    return None   # sub2api 暂时连不上：这次不放行，也不记
+                if exc.status not in (401, 403):
+                    return None   # 连不上，或 sub2api 自己出错（重启中的 502、429 之类）：这次不放行，也不记
                 allowed = False
             self.remember(digest, allowed)
             return token if allowed else None

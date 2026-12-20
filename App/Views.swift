@@ -306,7 +306,8 @@ struct RefreshRing: View {
                 Circle().trim(from: 1 - left, to: 1)
                     .stroke(Color.green, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                    .animation(.linear(duration: 1), value: left)
+                // No animation between ticks: a 1 s animation restarted every second never stops, and on macOS
+                // each of its frames re-lays out the whole window (~20% of a core). A 6° step a second reads the same.
             }
         }
     }
@@ -1172,12 +1173,12 @@ private struct RelayForm: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(kind).font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
             Text(title).font(.system(size: 16, weight: .semibold)).padding(.top, 3)
-            field("名称") { TextField("", text: $name, prompt: hint("可选")) }
-            field("地址") { TextField("", text: $baseURL, prompt: hint("https://example.com")) }
-            field("Key") { SecureField("", text: $key, prompt: hint(keySaved ? "已保存，输入新的以替换" : "粘贴 API Key")) }
-            field("访问令牌") { SecureField("", text: $accessToken, prompt: hint(accessSaved ? "已保存，输入新的以替换" : "可选")) }
+            FormField("名称") { TextField("", text: $name, prompt: hint("可选")) }
+            FormField("地址") { TextField("", text: $baseURL, prompt: hint("https://example.com")) }
+            FormField("Key") { SecureField("", text: $key, prompt: hint(keySaved ? "已保存，输入新的以替换" : "粘贴 API Key")) }
+            FormField("访问令牌") { SecureField("", text: $accessToken, prompt: hint(accessSaved ? "已保存，输入新的以替换" : "可选")) }
                 .help("new-api 中转（如 corecode）的系统访问令牌，在网站「个人设置 → 安全设置」生成。填了能显示近 30 天每天的花费；不填就从切号开始记录的那天起，按余额变化估算。")
-            field("计费") {
+            FormField("计费") {
                 HStack(spacing: 6) {
                     Text("1 额度 =").foregroundStyle(Palette.inkMuted)
                     Text((currency ?? .usd).symbol).foregroundStyle(Palette.inkMuted)
@@ -1241,18 +1242,6 @@ private struct RelayForm: View {
     private func note(_ text: String) -> some View {
         Text(text).font(.system(size: 11.5)).foregroundStyle(Palette.alarm).padding(.top, 12)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func field<Input: View>(_ label: String, @ViewBuilder input: () -> Input) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
-            input()
-                .textFieldStyle(.plain).labelsHidden()
-                .font(.system(size: 13.5))
-                .frame(minHeight: 20)
-            Rectangle().fill(Palette.inkText.opacity(0.18)).frame(height: 1)
-        }
-        .padding(.top, 14)
     }
 }
 
@@ -1344,11 +1333,11 @@ struct Sub2APILoginSheet: View {
                 .padding(2)
                 .background(Capsule().fill(Palette.inkText.opacity(0.08)))
                 .padding(.top, 16)
-                field("用户名") { TextField("", text: $email) }
-                field("密码") { SecureField("", text: $password) }
-                if signUp { field("邀请码") { TextField("", text: $invitation) } }
+                FormField("用户名") { TextField("", text: $email) }
+                FormField("密码") { SecureField("", text: $password) }
+                if signUp { FormField("邀请码") { TextField("", text: $invitation) } }
             } else {
-                field("验证码") { TextField("", text: $code) }
+                FormField("验证码") { TextField("", text: $code) }
             }
             if let error {
                 Text(error).font(.system(size: 11.5)).foregroundStyle(Palette.alarm).padding(.top, 12)
@@ -1396,18 +1385,6 @@ struct Sub2APILoginSheet: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-    }
-
-    private func field<Input: View>(_ label: String, @ViewBuilder input: () -> Input) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
-            input()
-                .textFieldStyle(.plain).labelsHidden()
-                .font(.system(size: 13.5))
-                .frame(minHeight: 20)
-            Rectangle().fill(Palette.inkText.opacity(0.18)).frame(height: 1)
-        }
-        .padding(.top, 14)
     }
 
     private func submit() {
@@ -1526,5 +1503,28 @@ struct Sub2APIRecordsSheet: View {
         static func tokens(_ n: Int) -> String {
             n >= 1_000_000 ? String(format: "%.1fM", Double(n) / 1_000_000) : n >= 1000 ? String(format: "%.1fk", Double(n) / 1000) : String(n)
         }
+    }
+}
+
+/// A form row: a small label over a plain input with a hairline under it (the relay editors and the sign-in sheet).
+struct FormField<Input: View>: View {
+    let label: String
+    let input: Input
+
+    init(_ label: String, @ViewBuilder input: () -> Input) {
+        self.label = label
+        self.input = input()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label).font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
+            input
+                .textFieldStyle(.plain).labelsHidden()
+                .font(.system(size: 13.5))
+                .frame(minHeight: 20)
+            Rectangle().fill(Palette.inkText.opacity(0.18)).frame(height: 1)
+        }
+        .padding(.top, 14)
     }
 }

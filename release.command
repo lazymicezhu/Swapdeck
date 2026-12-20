@@ -20,11 +20,15 @@ KEY="$HOME/Library/Application Support/Swapdeck-release/sparkle_ed25519.key"
   || { echo "git 身份不是 Lazymice <130998159+lazymicezhu@users.noreply.github.com>，已停止。"; exit 1; }
 [[ "$(git rev-parse --abbrev-ref HEAD)" == "main" ]] || { echo "请在 main 分支发版。"; exit 1; }
 [[ -z "$(git status --porcelain)" ]] || { echo "还有未提交的改动，先提交再发版。"; exit 1; }
-git rev-parse "v$VERSION" >/dev/null 2>&1 && { echo "v$VERSION 已存在。"; exit 1; }
+# Released versions are tags on GitHub; a local clone may not have fetched them all.
+git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1 && { echo "v$VERSION 已发布过。"; exit 1; }
+git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null && { echo "本地已有 v$VERSION 标签。"; exit 1; }
 
 PLIST=App/Info.plist
 BUILD=$(( $(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" $PLIST) + 1 ))
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD" $PLIST
+# Until the version is committed, any failure puts Info.plist back as it was.
+trap 'git checkout -q -- $PLIST' EXIT
 
 zsh build.command
 zsh dmg.command   # install window for people downloading by hand
@@ -34,6 +38,7 @@ SIG=$(Vendor/bin/sign_update --ed-key-file "$KEY" "$ZIP")   # sparkle:edSignatur
 
 git add $PLIST
 git commit -q -m "Release $VERSION"
+trap - EXIT
 git push -q origin main
 
 # GitHub API with the token git already uses for this Mac (never printed).

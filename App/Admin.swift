@@ -24,10 +24,8 @@ struct ServerAccount: Identifiable, Hashable {
     var id: Int
     var name: String
     var platform: String
-    var type: String
     var status: String
     var schedulable: Bool
-    var error: String
     var email: String?
     var planType: String?
     /// The upstream subscription's end (ChatGPT's entitlement), as sub2api last read it.
@@ -35,10 +33,7 @@ struct ServerAccount: Identifiable, Hashable {
     /// The expiry the owner set on the account in sub2api.
     var expiresAt: Date?
     var rateLimitReset: Date?
-    var lastUsed: Date?
     var groupIDs: [Int]
-    /// Both the 5-hour and the 7-day auto-pause are switched off on the server.
-    var autoPauseOff = false
     /// The proxy its requests go out through; nil goes out from the server's own address.
     var proxyID: Int?
     var fiveHour: ServerWindow?
@@ -75,9 +70,6 @@ struct ServerOverview: Hashable {
     var queueDepth: Int?
     var qps: Double?
     var qpsPeak: Double?
-    var tps: Double?
-    var errorRate: Double?
-    var sla: Double?
     var ttftP50: Int?
     var durationP50: Int?
     var requests: Int?
@@ -121,7 +113,6 @@ final class AdminStore {
     private static let ownAccess = "sub2api.admin", ownRefresh = "sub2api.admin-refresh"
 
     private(set) var email: String?
-    private(set) var userID: Int?
     private(set) var signedIn = false
     private(set) var checking = false
 
@@ -177,7 +168,6 @@ final class AdminStore {
         accessKey = access; refreshKey = refresh
         if case .success(let me) = await api("user/profile"), (me["role"] as? String) == "admin" {
             email = me["email"] as? String
-            userID = Sub2API.int(me["id"])
             signedIn = true
             return true
         }
@@ -216,39 +206,60 @@ final class AdminStore {
         // A Codex relay sign-in is left alone; only this store's own tokens are removed.
         try? Secrets.set([Self.ownAccess: nil, Self.ownRefresh: nil])
         accessKey = Self.ownAccess; refreshKey = Self.ownRefresh
-        signedIn = false; email = nil; userID = nil
+        signedIn = false; email = nil
         accounts = []; accountsRead = false; chatGPTGroupID = nil; overview = nil; ranking = []; usersNote = nil; recent = []; hourlyCost = [:]
         traffic = nil
     }
 
     /// An authorized call; an expired access token is renewed once.
     func api(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: [String: Any]? = nil) async -> Result<[String: Any], Sub2API.Failure> {
-        let expired = Sub2API.Failure(status: 401, message: "登录已失效，请重新登录。")
-        if let token = Secrets.get(accessKey) {
-            let result = await Sub2API.call(path, method: method, query: query, body: body, token: token)
+        let used = Secrets.get(accessKey)
+        if let used {
+            let result = await Sub2API.call(path, method: method, query: query, body: body, token: used)
             guard case .failure(let failure) = result, failure.status == 401 else { return result }
         }
-        guard let refresh = Secrets.get(refreshKey), case .success(let renewed) = await Sub2API.refresh(refresh) else { return .failure(expired) }
-        try? Secrets.set([accessKey: renewed.access, refreshKey: renewed.refresh ?? refresh])
-        return await Sub2API.call(path, method: method, query: query, body: body, token: renewed.access)
+        guard let renewed = await token(replacing: used ?? "") else { return .failure(Self.expired) }
+        return await Sub2API.call(path, method: method, query: query, body: body, token: renewed)
     }
 
-    /// The access token, renewed first when `renew`; nil when signed out or it cannot be renewed.
-    func token(renew: Bool = false) async -> String? {
-        if !renew { return Secrets.get(accessKey) }
-        guard let refresh = Secrets.get(refreshKey), case .success(let renewed) = await Sub2API.refresh(refresh) else { return nil }
-        try? Secrets.set([accessKey: renewed.access, refreshKey: renewed.refresh ?? refresh])
-        return renewed.access
+    private static let expired = Sub2API.Failure(status: 401, message: "登录已失效，请重新登录。")
+
+    /// The renewal under way, for the refresh token it was started with.
+    private var renewal: (refreshKey: String, task: Task<String?, Never>)?
+
+    /// The access token. Given `expired`, the one the server just turned away, a renewed one instead: renewed here
+    /// unless another call already did so meanwhile, and calls that find it expired together share one renewal —
+    /// the refresh token is replaced each time it is used, so a second renewal with the same one would fail. Nil
+    /// when signed out or it cannot be renewed.
+    func token(replacing expired: String? = nil) async -> String? {
+        let current = Secrets.get(accessKey)
+        guard let expired else { return current }
+        if let current, current != expired { return current }
+        if let renewal, renewal.refreshKey == refreshKey { return await renewal.task.value }
+        let access = accessKey, refreshing = refreshKey
+        let task = Task<String?, Never> {
+            guard let refresh = Secrets.get(refreshing), case .success(let renewed) = await Sub2API.refresh(refresh) else { return nil }
+            do { try Secrets.set([access: renewed.access, refreshing: renewed.refresh ?? refresh]) } catch {
+                // The old refresh token is spent; this one works until the app quits.
+                NSLog("Swapdeck: renewed admin tokens could not be saved: \(error)")
+            }
+            return renewed.access
+        }
+        renewal = (refreshing, task)
+        let token = await task.value
+        if renewal?.refreshKey == refreshing { renewal = nil }
+        return token
     }
 
     /// A call to the check service beside the relay, signed in as this admin; an expired token is renewed once.
     func checks(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<Data, Sub2API.Failure> {
-        for renew in [false, true] {
-            guard let token = await token(renew: renew) else { break }
-            let result = await Sub2API.checks(path, method: method, query: query, body: body, token: token)
+        let used = Secrets.get(accessKey)
+        if let used {
+            let result = await Sub2API.checks(path, method: method, query: query, body: body, token: used)
             guard case .failure(let failure) = result, failure.status == 401 else { return result }
         }
-        return .failure(Sub2API.Failure(status: 401, message: "登录已失效，请重新登录。"))
+        guard let renewed = await token(replacing: used ?? "") else { return .failure(Self.expired) }
+        return await Sub2API.checks(path, method: method, query: query, body: body, token: renewed)
     }
 
     // MARK: Reading
@@ -316,18 +327,19 @@ final class AdminStore {
 
     private func loadAccounts() async {
         var rows: [[String: Any]] = []
-        for page in 1...10 {
+        var page = 1, more = true
+        while more && page <= 10 {
             let query = [URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "page_size", value: "100")]
             switch await api("admin/accounts", query: query) {
             case .success(let data):
                 let items = Sub2API.list(data)
                 rows += items
-                if items.count < 100 { break } else { continue }
+                more = items.count == 100
+                page += 1
             case .failure(let failure):
                 message = "读取账号失败：\(failure.message)"
                 return
             }
-            break
         }
         var list = rows.compactMap(Self.account)
         let ids = list.map(\.id)
@@ -336,30 +348,49 @@ final class AdminStore {
         async let busy = api("admin/ops/concurrency")
         let read = list
         async let cycles = loadCycles(read)
-        let usageMap = (try? await usage.get())?["usage"] as? [String: Any] ?? [:]
-        let todayMap = (try? await today.get())?["stats"] as? [String: Any] ?? [:]
-        let busyMap = (try? await busy.get())?["account"] as? [String: Any] ?? [:]
+        // A batch that failed leaves each account what the last read gave it, rather than nothing.
+        let usageMap = (try? await usage.get()).map { $0["usage"] as? [String: Any] ?? [:] }
+        let todayMap = (try? await today.get()).map { $0["stats"] as? [String: Any] ?? [:] }
+        let busyMap = (try? await busy.get()).map { $0["account"] as? [String: Any] ?? [:] }
         let cycleMap = await cycles
+        let before = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for i in list.indices {
-            let key = String(list[i].id)
-            if let info = usageMap[key] as? [String: Any] {
-                list[i].fiveHour = Self.window(info["five_hour"])
-                list[i].sevenDay = Self.window(info["seven_day"])
+            let key = String(list[i].id), old = before[list[i].id]
+            if let usageMap {
+                if let info = usageMap[key] as? [String: Any] {
+                    list[i].fiveHour = Self.window(info["five_hour"])
+                    list[i].sevenDay = Self.window(info["seven_day"])
+                }
+            } else {
+                list[i].fiveHour = old?.fiveHour
+                list[i].sevenDay = old?.sevenDay
             }
-            if let stats = todayMap[key] as? [String: Any] {
-                list[i].todayRequests = Sub2API.int(stats["requests"])
-                list[i].todayTokens = Sub2API.int(stats["tokens"])
-                list[i].todayCost = Sub2API.number(stats["cost"])
+            if let todayMap {
+                if let stats = todayMap[key] as? [String: Any] {
+                    list[i].todayRequests = Sub2API.int(stats["requests"])
+                    list[i].todayTokens = Sub2API.int(stats["tokens"])
+                    list[i].todayCost = JSON.number(stats["cost"])
+                }
+            } else {
+                list[i].todayRequests = old?.todayRequests
+                list[i].todayTokens = old?.todayTokens
+                list[i].todayCost = old?.todayCost
             }
-            if let load = busyMap[key] as? [String: Any] {
-                list[i].inUse = Sub2API.int(load["current_in_use"])
-                list[i].capacity = Sub2API.int(load["max_capacity"])
+            if let busyMap {
+                if let load = busyMap[key] as? [String: Any] {
+                    list[i].inUse = Sub2API.int(load["current_in_use"])
+                    list[i].capacity = Sub2API.int(load["max_capacity"])
+                }
+            } else {
+                list[i].inUse = old?.inUse
+                list[i].capacity = old?.capacity
             }
-            list[i].cycle = cycleMap[list[i].id]
+            list[i].cycle = cycleMap[list[i].id] ?? old?.cycle
         }
         accounts = list
         accountsRead = true
-        UsageHistory.shared.record(list)
+        // Readings carried over from the last read are not new ones.
+        if usageMap != nil { UsageHistory.shared.record(list) }
     }
 
     private func loadOverview() async {
@@ -369,14 +400,12 @@ final class AdminStore {
             let qps = data["qps"] as? [String: Any] ?? [:]
             overview = ServerOverview(
                 healthScore: Sub2API.int(data["health_score"]),
-                cpu: Sub2API.number(system["cpu_usage_percent"]),
+                cpu: JSON.number(system["cpu_usage_percent"]),
                 memoryUsedMB: Sub2API.int(system["memory_used_mb"]), memoryTotalMB: Sub2API.int(system["memory_total_mb"]),
-                memoryPercent: Sub2API.number(system["memory_usage_percent"]),
+                memoryPercent: JSON.number(system["memory_usage_percent"]),
                 dbOK: system["db_ok"] as? Bool, redisOK: system["redis_ok"] as? Bool,
                 queueDepth: Sub2API.int(system["concurrency_queue_depth"]),
-                qps: Sub2API.number(qps["current"]), qpsPeak: Sub2API.number(qps["peak"]),
-                tps: Sub2API.number((data["tps"] as? [String: Any])?["current"]),
-                errorRate: Sub2API.number(data["error_rate"]), sla: Sub2API.number(data["sla"]),
+                qps: JSON.number(qps["current"]), qpsPeak: JSON.number(qps["peak"]),
                 ttftP50: Sub2API.int((data["ttft"] as? [String: Any])?["p50_ms"]),
                 durationP50: Sub2API.int((data["duration"] as? [String: Any])?["p50_ms"]),
                 requests: Sub2API.int(data["request_count_total"]), tokens: Sub2API.int(data["token_consumed"]))
@@ -390,7 +419,7 @@ final class AdminStore {
     /// The server's cost by clock hour. sub2api names each hour in its database's time zone ("2026-12-07 15:00"),
     /// Asia/Hong_Kong on this server; a failed read keeps what was read before.
     private func loadHourlyCost() async {
-        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"; day.timeZone = Self.databaseZone
+        let day = Self.dayInDatabase
         let end = Date(), start = end.addingTimeInterval(-89 * 86400)
         let query = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
                      URLQueryItem(name: "granularity", value: "hour"), URLQueryItem(name: "timezone", value: Self.databaseZone.identifier)]
@@ -400,7 +429,7 @@ final class AdminStore {
         for row in data["trend"] as? [[String: Any]] ?? [] {
             let n = (row["date"] as? String ?? "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
             guard n.count >= 4, let hour = calendar.date(from: DateComponents(year: n[0], month: n[1], day: n[2], hour: n[3])) else { continue }
-            out[hour, default: 0] += Sub2API.number(row["cost"]) ?? Sub2API.number(row["actual_cost"]) ?? 0
+            out[hour, default: 0] += JSON.number(row["cost"]) ?? JSON.number(row["actual_cost"]) ?? 0
         }
         hourlyCost = out
     }
@@ -412,7 +441,7 @@ final class AdminStore {
     func loadUsers() async {
         guard signedIn else { return }
         let days = rankDays
-        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
+        let day = Self.dayHere
         let end = Date(), start = Calendar.current.date(byAdding: .day, value: -(days - 1), to: end) ?? end
         let range = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
                      URLQueryItem(name: "timezone", value: TimeZone.current.identifier)]
@@ -426,13 +455,13 @@ final class AdminStore {
                 ranking = (data["ranking"] as? [[String: Any]] ?? []).compactMap { row in
                     guard let id = Sub2API.int(row["user_id"]) else { return nil }
                     return ServerUserRank(id: id, email: row["email"] as? String ?? "", username: row["username"] as? String ?? "",
-                                          cost: Sub2API.number(row["actual_cost"]) ?? 0, requests: Sub2API.int(row["requests"]) ?? 0,
+                                          cost: JSON.number(row["actual_cost"]) ?? 0, requests: Sub2API.int(row["requests"]) ?? 0,
                                           tokens: Sub2API.int(row["tokens"]) ?? 0)
                 }
                 .filter { $0.requests > 0 || $0.cost > 0 }
                 .sorted { ($0.cost, $0.requests, $1.display) > ($1.cost, $1.requests, $0.display) }
                 // The server's totals cover every user, also any past the 50 the ranking returns.
-                rankingCost = Sub2API.number(data["total_actual_cost"]) ?? ranking.reduce(0) { $0 + $1.cost }
+                rankingCost = JSON.number(data["total_actual_cost"]) ?? ranking.reduce(0) { $0 + $1.cost }
                 rankingRequests = Sub2API.int(data["total_requests"]) ?? ranking.reduce(0) { $0 + $1.requests }
                 usersNote = nil
             case .failure(let failure):
@@ -447,7 +476,7 @@ final class AdminStore {
                 return ServerRequest(id: id, at: at, user: name, accountID: Sub2API.int(row["account_id"]) ?? 0, model: row["model"] as? String ?? "—",
                                      input: Sub2API.int(row["input_tokens"]) ?? 0, output: Sub2API.int(row["output_tokens"]) ?? 0,
                                      cached: Sub2API.int(row["cache_read_tokens"]) ?? 0,
-                                     cost: Sub2API.number(row["actual_cost"]) ?? Sub2API.number(row["total_cost"]) ?? 0,
+                                     cost: JSON.number(row["actual_cost"]) ?? JSON.number(row["total_cost"]) ?? 0,
                                      durationMs: Sub2API.int(row["duration_ms"]))
             }
         }
@@ -459,17 +488,15 @@ final class AdminStore {
     private static func account(_ row: [String: Any]) -> ServerAccount? {
         guard let id = Sub2API.int(row["id"]) else { return nil }
         let credentials = row["credentials"] as? [String: Any] ?? [:]
-        let extra = row["extra"] as? [String: Any] ?? [:]
         func text(_ value: Any?) -> String? { (value as? String).flatMap { $0.isEmpty ? nil : $0 } }
         return ServerAccount(
-            id: id, name: row["name"] as? String ?? "#\(id)", platform: row["platform"] as? String ?? "", type: row["type"] as? String ?? "",
-            status: row["status"] as? String ?? "", schedulable: row["schedulable"] as? Bool ?? true, error: row["error_message"] as? String ?? "",
+            id: id, name: row["name"] as? String ?? "#\(id)", platform: row["platform"] as? String ?? "",
+            status: row["status"] as? String ?? "", schedulable: row["schedulable"] as? Bool ?? true,
             email: text(credentials["email"]) ?? text(row["parent_email"]),
             planType: text(credentials["plan_type"]) ?? text(row["parent_plan_type"]),
             subscriptionExpires: date(credentials["subscription_expires_at"]) ?? date(row["parent_subscription_expires_at"]),
-            expiresAt: date(row["expires_at"]), rateLimitReset: date(row["rate_limit_reset_at"]), lastUsed: date(row["last_used_at"]),
+            expiresAt: date(row["expires_at"]), rateLimitReset: date(row["rate_limit_reset_at"]),
             groupIDs: (row["group_ids"] as? [Any] ?? []).compactMap(Sub2API.int),
-            autoPauseOff: extra["auto_pause_5h_disabled"] as? Bool == true && extra["auto_pause_7d_disabled"] as? Bool == true,
             proxyID: Sub2API.int(row["proxy_id"]),
             createdAt: date(row["created_at"]))
     }
@@ -487,33 +514,51 @@ final class AdminStore {
         return start
     }
 
-    /// What each account served since its `cycleStart`, by whole days in this Mac's time zone.
+    /// What each account served since its `cycleStart`, by whole days in this Mac's time zone. A few accounts are
+    /// asked at a time, not all at once.
     private func loadCycles(_ list: [ServerAccount]) async -> [Int: ServerUsage] {
-        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
+        let day = Self.dayHere
         let today = day.string(from: Date()), zone = TimeZone.current.identifier
         let asks: [(Int, String)] = list.compactMap { account in Self.cycleStart(account).map { (account.id, day.string(from: $0)) } }
         return await withTaskGroup(of: (Int, ServerUsage?).self) { group in
-            for (id, start) in asks {
+            var pending = asks.makeIterator()
+            func add() {
+                guard let (id, start) = pending.next() else { return }
                 group.addTask { @MainActor in
                     let query = [URLQueryItem(name: "account_id", value: String(id)), URLQueryItem(name: "start_date", value: start),
                                  URLQueryItem(name: "end_date", value: today), URLQueryItem(name: "timezone", value: zone)]
                     guard case .success(let data) = await self.api("admin/usage/stats", query: query) else { return (id, nil) }
                     return (id, ServerUsage(requests: Sub2API.int(data["total_requests"]) ?? 0, tokens: Sub2API.int(data["total_tokens"]) ?? 0,
-                                            cost: Sub2API.number(data["total_account_cost"]) ?? Sub2API.number(data["total_cost"]) ?? 0))
+                                            cost: JSON.number(data["total_account_cost"]) ?? JSON.number(data["total_cost"]) ?? 0))
                 }
             }
+            for _ in 0..<5 { add() }
             var found: [Int: ServerUsage] = [:]
-            for await (id, usage) in group { if let usage { found[id] = usage } }
+            for await (id, usage) in group {
+                if let usage { found[id] = usage }
+                add()
+            }
             return found
         }
+    }
+
+    /// yyyy-MM-dd as the server reads it, in the Gregorian calendar whatever this Mac's calendar is: in this Mac's
+    /// time zone, and in the server database's.
+    private static let dayHere = dayFormatter(.autoupdatingCurrent), dayInDatabase = dayFormatter(databaseZone)
+
+    private static func dayFormatter(_ zone: TimeZone) -> DateFormatter {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian); f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = zone; f.dateFormat = "yyyy-MM-dd"
+        return f
     }
 
     private static func window(_ value: Any?) -> ServerWindow? {
         guard let w = value as? [String: Any] else { return nil }
         let stats = w["window_stats"] as? [String: Any] ?? [:]
-        return ServerWindow(utilization: Sub2API.number(w["utilization"]) ?? 0, resetsAt: date(w["resets_at"]),
+        return ServerWindow(utilization: JSON.number(w["utilization"]) ?? 0, resetsAt: date(w["resets_at"]),
                             requests: Sub2API.int(stats["requests"]) ?? 0, tokens: Sub2API.int(stats["tokens"]) ?? 0,
-                            cost: Sub2API.number(stats["cost"]) ?? 0)
+                            cost: JSON.number(stats["cost"]) ?? 0)
     }
 
     nonisolated(unsafe) private static let isoPlain = ISO8601DateFormatter()
@@ -541,7 +586,7 @@ final class AdminStore {
             parsedLock.unlock()
             return d
         }
-        if let n = Sub2API.number(value), n > 0 { return Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n) }
+        if let n = JSON.number(value), n > 0 { return Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n) }
         return nil
     }
 
@@ -621,7 +666,7 @@ final class AdminStore {
                 return verb + (reason ?? "服务器没有改成")
             }
         }
-        if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].groupIDs = ids; accounts[i].autoPauseOff = !on }
+        if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].groupIDs = ids }
         return nil
     }
 

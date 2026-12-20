@@ -9,7 +9,7 @@
 - 单独的 systemd 服务 `swapdeck-recorder`，代码在 `/opt/swapdeck-recorder`，不在 `/opt/sub2api` 里，也不进它的 compose。升级 sub2api（换镜像、重启）碰不到它。
 - 只通过管理接口读数据，用的是一个**只读的限定权限管理 key**（sub2api 后台「设置 → Admin API Keys」里的「Swapdeck 记录器」，权限只有 `accounts.read / identity.read / usage.read / stats.read`）。不连数据库，不改配置。
 - 资源上限：内存 128 MB、CPU 20%、nice 10；以 DynamicUser 运行，只能写自己的数据目录。
-- 升级 sub2api 期间读不到数据，记录器只记一次失败，恢复后自动接上。连续失败 3 次以上，切号会在站点页提示。
+- 升级 sub2api 期间读不到数据，记录器照样每分钟重试，日志只在连续失败第 1、3 次和之后每 60 次时各记一条，恢复后记一条「恢复正常」并自动接上。连续失败 3 次以上，切号会在站点页提示。
 
 ## 服务器上的文件
 

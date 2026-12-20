@@ -198,8 +198,11 @@ struct SiteLead: View {
         } else if checks.busy {
             LeadButton(title: "停止", quiet: true, action: runner.stop)
         } else {
-            let none = !all.contains(where: \.checkable)
-            LeadButton(title: "全部检测", quiet: false) { runner.checkAll(all, .ciallo) }
+            // Only those in the ChatGPT group: 暂停接单 serves nobody, so its answer can wait for a check of its own.
+            // While the group is not known (nil) every account counts as serving, as the list itself does.
+            let serving = all.filter { $0.inService != false }
+            let none = !serving.contains(where: \.checkable)
+            LeadButton(title: "全部检测", quiet: false) { runner.checkAll(serving, .ciallo) }
                 .disabled(none).opacity(none ? 0.35 : 1)
         }
     }
@@ -214,10 +217,12 @@ struct SiteManageMenu: View {
     init(all: [SiteAccount]) { self.all = all }
 
     var body: some View {
+        // Like 全部检测, only the accounts taking orders.
+        let serving = all.filter { $0.inService != false }
         Menu {
             Section("Ciallo 检测用 \(checks.model) · \(checks.effort)") {
-                Button("全部指纹检测") { SiteRunner.shared.checkAll(all, .fingerprint) }
-                    .disabled(!checks.hasFingerprintEnv || checks.busy || !all.contains(where: \.checkable))
+                Button("全部指纹检测") { SiteRunner.shared.checkAll(serving, .fingerprint) }
+                    .disabled(!checks.hasFingerprintEnv || checks.busy || !serving.contains(where: \.checkable))
                 if !checks.hasFingerprintEnv {
                     Button(checks.installing ? "正在安装指纹环境…" : "安装指纹环境") { Task { await checks.installFingerprintEnv() } }
                         .disabled(checks.installing)
@@ -306,9 +311,7 @@ final class RemovedAccounts {
     /// Names with a key, check or fingerprint kept that the server does not list.
     static var names: Set<String> {
         guard known else { return [] }
-        let checks = CheckStore.shared
-        let here = Set(checks.keys.map(\.name)).union(checks.history.map(\.account)).union(checks.fingerprints.map(\.account))
-        return here.subtracting(AdminStore.shared.accounts.map(\.name))
+        return CheckStore.shared.knownNames.subtracting(AdminStore.shared.accounts.map(\.name))
     }
 
     func since(_ name: String) -> Date? { dates[name].flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil } }
@@ -603,9 +606,12 @@ enum SiteText {
 
 /// When a rate-limit window comes back, in the words the Mac app uses.
 enum ResetText {
-    /// 20:10 today, 11月20日 otherwise.
+    /// 20:10 today, 明天 02:00 tomorrow, 11月20日 otherwise.
     static func moment(_ date: Date) -> String {
-        date.timeIntervalSinceNow < 86400 ? date.formatted(.dateTime.hour().minute()) : date.formatted(.dateTime.month().day())
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return date.formatted(.dateTime.hour().minute()) }
+        if calendar.isDateInTomorrow(date) { return "明天 " + date.formatted(.dateTime.hour().minute()) }
+        return date.formatted(.dateTime.month().day())
     }
     static func countdown(to date: Date, now: Date = Date()) -> String {
         let seconds = max(0, Int(date.timeIntervalSince(now)))
@@ -613,9 +619,6 @@ enum ResetText {
         if hours >= 24 { return "\(hours / 24) 天 \(hours % 24) 小时" }
         if hours > 0 { return "\(hours) 小时 \(minutes) 分" }
         return "\(max(minutes, 1)) 分钟"
-    }
-    static func detail(_ date: Date) -> String {
-        "\(countdown(to: date))后恢复（\(date.formatted(.dateTime.month().day().hour().minute()))）"
     }
 }
 
@@ -641,7 +644,7 @@ struct SiteAccount: Identifiable {
     /// are read, a key whose account is not among them belongs to 已移除 instead.
     @MainActor static var all: [SiteAccount] {
         let admin = AdminStore.shared, checks = CheckStore.shared
-        let keys = Dictionary(checks.keys.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        let keys = checks.keyByName
         let onServer = admin.accounts.map { SiteAccount(name: $0.name, server: $0, key: keys[$0.name]) }
         if RemovedAccounts.known { return onServer }
         let names = Set(admin.accounts.map(\.name))
@@ -652,16 +655,21 @@ struct SiteAccount: Identifiable {
     @MainActor static var removed: [SiteAccount] {
         guard RemovedAccounts.known else { return [] }
         let checks = CheckStore.shared, store = RemovedAccounts.shared
-        let keys = Dictionary(checks.keys.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        let keys = checks.keyByName
         return RemovedAccounts.names.map { name in
             SiteAccount(name: name, server: nil, key: keys[name], removed: .some(store.since(name)), recorded: checks.recordedLabels[name])
         }
         .sorted { ($0.removed??.timeIntervalSince1970 ?? 0, $0.lastSeen?.timeIntervalSince1970 ?? 0, $1.name) > ($1.removed??.timeIntervalSince1970 ?? 0, $1.lastSeen?.timeIntervalSince1970 ?? 0, $0.name) }
     }
 
-    /// The account by name, wherever it is listed.
+    /// The account by name, wherever it is listed: the same as looking it up in `all`, then `removed`, without
+    /// building either.
     @MainActor static func named(_ name: String) -> SiteAccount? {
-        all.first { $0.name == name } ?? removed.first { $0.name == name }
+        let checks = CheckStore.shared, key = checks.keyByName[name]
+        if let server = AdminStore.shared.accounts.first(where: { $0.name == name }) { return SiteAccount(name: name, server: server, key: key) }
+        guard RemovedAccounts.known else { return key.map { SiteAccount(name: name, server: nil, key: $0) } }
+        guard checks.knownNames.contains(name) else { return nil }
+        return SiteAccount(name: name, server: nil, key: key, removed: .some(RemovedAccounts.shared.since(name)), recorded: checks.recordedLabels[name])
     }
 
     /// The newest check or fingerprint kept for it.
@@ -675,12 +683,6 @@ struct SiteAccount: Identifiable {
         if let email = server?.email, !email.isEmpty, email != label { return local(email) }
         guard label != name, let tail = name.split(separator: "-", maxSplits: 1).last, tail.contains("@") else { return "" }
         return local(String(tail))
-    }
-    /// The whole address, for the account's page.
-    var address: String? {
-        if let email = server?.email, !email.isEmpty { return email }
-        guard let tail = name.split(separator: "-", maxSplits: 1).last, tail.contains("@") else { return nil }
-        return String(tail)
     }
 
     enum State { case fine, limited(Date), paused, off(String), failed, local }

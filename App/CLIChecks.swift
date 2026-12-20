@@ -50,7 +50,8 @@ final class CLICheckStore {
     private(set) var status: String?
     private(set) var message: String?
     private(set) var loaded = false
-    private var process: Process?
+    /// Reaches the script being run, also before it has started, so a stop then still ends it.
+    private var gate: ProcessGate?
     private var stopping = false
 
     nonisolated static var history: URL { CheckFiles.dir.appendingPathComponent("cli_fingerprint.jsonl") }
@@ -96,6 +97,8 @@ final class CLICheckStore {
 
     var hasFingerprintEnv: Bool { FileManager.default.fileExists(atPath: CheckFiles.venvPython) }
     private var installing = false
+    /// Asked for while the environment is being put in place: run once it is there.
+    private var deferred: [Job] = []
 
     func checkAll(_ kind: CheckKind) { enqueue(lines.map { Job(id: $0.id, kind: kind) }) }
     func check(_ line: CLILine, _ kind: CheckKind) { enqueue([Job(id: line.id, kind: kind)]) }
@@ -105,13 +108,16 @@ final class CLICheckStore {
     private func enqueue(_ jobs: [Job]) {
         // The fingerprint runs here, in its own Python environment: put in place the first time it is asked for.
         if jobs.contains(where: { $0.kind == .fingerprint }), !hasFingerprintEnv {
+            deferred += jobs.filter { !deferred.contains($0) }
             guard !installing else { return }
             installing = true
             message = "正在本机安装指纹检测环境…"
             Task {
                 let problem = await CheckFiles.installEnv()
                 installing = false
-                if let problem { message = "安装指纹检测环境失败：\(problem)" } else { enqueue(jobs) }
+                let held = deferred
+                deferred = []
+                if let problem { message = "安装指纹检测环境失败：\(problem)" } else if !held.isEmpty { enqueue(held) }
             }
             return
         }
@@ -126,9 +132,11 @@ final class CLICheckStore {
 
     /// Ends the line being asked and lets the rest go.
     func stop() {
+        deferred = []
+        guard current != nil else { return }
         stopping = true
         queue = []
-        if let process, process.isRunning { process.terminate() }
+        gate?.cancel()
     }
 
     private func next() {
@@ -204,9 +212,12 @@ final class CLICheckStore {
         p.standardInput = input
         if let data = try? JSONSerialization.data(withJSONObject: target) { input.fileHandleForWriting.write(data) }
         try? input.fileHandleForWriting.close()
-        process = p
-        let stderr = await CheckStore.shared.stream(p) { event in self.event(event, line: line, kind: kind) }
-        process = nil
+        let gate = ProcessGate()
+        // Stopped between being picked and getting here: not started at all.
+        if stopping { gate.cancel() }
+        self.gate = gate
+        let stderr = await CheckStore.shared.stream(p, gate: gate) { event in self.event(event, line: line, kind: kind) }
+        self.gate = nil
         status = nil
         let why = "检测脚本意外退出。" + stderr.split(separator: "\n").suffix(2).joined(separator: " ")
         if kind == .ciallo, live[line.id]?.running == true {
@@ -403,7 +414,7 @@ private struct LinesSheet: View {
             Text("等待").foregroundStyle(.secondary)
         } else if queued {
             Text("排队").foregroundStyle(.tertiary)
-        } else if let error = live?.error, !now, store.latestCiallo(line)?.error != error {
+        } else if let error = live?.error, store.latestCiallo(line)?.error != error {
             // Could not even start (no key, no command line).
             Text("失败").foregroundStyle(Palette.warn).help(error)
         } else if let record = store.latestCiallo(line) {

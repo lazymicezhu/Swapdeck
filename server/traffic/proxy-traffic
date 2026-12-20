@@ -6,40 +6,67 @@
   proxy-traffic apply      按 /etc/proxy-traffic/proxies.conf 重新加载计数规则
   proxy-traffic save       把计数器增量累加进状态文件（定时器每 5 分钟跑）
 
-proxies.conf 每行：sub2api 代理编号|名字|IP|端口   （# 开头为注释）
+proxies.conf 每行：sub2api 代理编号|名字|IP|端口   （# 开头为注释；IP 可以是 IPv6；有误的行报出行号后跳过）
 上传 = 发往该 IP:端口；下载 = 从该 IP:端口回来。日期按香港时间。
 状态文件（644）给切号的记录器读：/swapdeck/traffic。
 """
-import json, os, subprocess, sys, tempfile
+import fcntl, ipaddress, json, os, re, subprocess, sys, tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 CONF = "/etc/proxy-traffic/proxies.conf"
 STATE = "/var/lib/proxy-traffic/state.json"
+LOCK = "/run/proxy-traffic.lock"
 TABLE = "proxy_traffic"
 HKT = timezone(timedelta(hours=8))
+COUNTER = re.compile(r"p(\d+)_(up|down)")
+
+
+def warn(message):
+    print(f"proxy-traffic: {message}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def locked():
+    """save / apply 一次只跑一个：拿到锁后再读计数器和状态，增量不会被两边各加一次。"""
+    with open(LOCK, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def load_conf():
-    out = []
+    out, seen = [], set()
     with open(CONF, encoding="utf-8") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            pid, name, ip, port = [x.strip() for x in line.split("|")]
-            out.append({"id": int(pid), "name": name, "ip": ip, "port": int(port)})
+            try:
+                parts = [x.strip() for x in line.split("|")]
+                if len(parts) != 4:
+                    raise ValueError("要有 4 段：编号|名字|IP|端口")
+                pid, name, ip, port = parts
+                pid, port, ip = int(pid), int(port), ipaddress.ip_address(ip)
+                if pid < 0 or not 0 < port < 65536:
+                    raise ValueError("编号或端口超出范围")
+                if pid in seen:
+                    raise ValueError(f"编号 {pid} 重复")
+            except ValueError as e:
+                warn(f"{CONF} 第 {number} 行有误，已跳过（{e}）：{line}")
+                continue
+            seen.add(pid)
+            out.append({"id": pid, "name": name, "ip": str(ip), "port": port, "family": "ip6" if ip.version == 6 else "ip"})
     return out
 
 
-def apply():
-    conf = load_conf()
+def apply(conf):
     lines = [f"table inet {TABLE}", f"delete table inet {TABLE}", f"table inet {TABLE} {{"]
     for p in conf:
         lines += [f"  counter p{p['id']}_up {{}}", f"  counter p{p['id']}_down {{}}"]
     rules = []
     for p in conf:
-        rules.append(f"    ip daddr {p['ip']} meta l4proto {{ tcp, udp }} th dport {p['port']} counter name p{p['id']}_up")
-        rules.append(f"    ip saddr {p['ip']} meta l4proto {{ tcp, udp }} th sport {p['port']} counter name p{p['id']}_down")
+        rules.append(f"    {p['family']} daddr {p['ip']} meta l4proto {{ tcp, udp }} th dport {p['port']} counter name p{p['id']}_up")
+        rules.append(f"    {p['family']} saddr {p['ip']} meta l4proto {{ tcp, udp }} th sport {p['port']} counter name p{p['id']}_down")
     for hook in ("forward", "input", "output"):
         lines.append(f"  chain {hook} {{ type filter hook {hook} priority -300; policy accept;")
         lines += rules
@@ -65,12 +92,26 @@ def boot_id():
         return f.read().strip()
 
 
+def empty_state():
+    return {"version": 2, "boot_id": "", "last": {}, "total": {}, "daily": {}, "proxies": []}
+
+
 def load_state():
     try:
         with open(STATE) as f:
-            return json.load(f)
+            st = json.load(f)
+        if not isinstance(st, dict):
+            raise ValueError("不是 JSON 对象")
     except FileNotFoundError:
-        return {"version": 2, "boot_id": "", "last": {}, "total": {}, "daily": {}, "proxies": []}
+        return empty_state()
+    except ValueError as e:
+        broken = f"{STATE}.corrupt-{datetime.now(HKT).strftime('%Y%m%d-%H%M%S')}"
+        os.replace(STATE, broken)
+        warn(f"状态文件坏了（{e}），已改名为 {broken}，从头开始记")
+        return empty_state()
+    for key, value in empty_state().items():
+        st.setdefault(key, value)
+    return st
 
 
 def write_state(st):
@@ -80,6 +121,8 @@ def write_state(st):
     fd, tmp = tempfile.mkstemp(dir=folder)
     with os.fdopen(fd, "w") as f:
         json.dump(st, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
     os.chmod(tmp, 0o644)
     os.replace(tmp, STATE)
 
@@ -88,20 +131,15 @@ def now_hkt():
     return datetime.now(HKT)
 
 
-def save():
-    conf = load_conf()
-    cur = read_counters()
-    if cur is None:
-        return
-    st = load_state()
+def count(st, cur, ids):
+    """把这些代理的计数器相对上次的增量累加进状态。"""
     bid = boot_id()
     if st["boot_id"] != bid:
         st["last"] = {}
         st["boot_id"] = bid
     day = now_hkt().strftime("%Y-%m-%d")
     daily = st["daily"].setdefault(day, {})
-    for p in conf:
-        pid = str(p["id"])
+    for pid in map(str, ids):
         total = st["total"].setdefault(pid, {"up": 0, "down": 0})
         today = daily.setdefault(pid, {"up": 0, "down": 0})
         for d in ("up", "down"):
@@ -112,10 +150,52 @@ def save():
             st["last"][k] = now
             total[d] += delta
             today[d] += delta
-    st["proxies"] = [{"id": p["id"], "name": p["name"], "address": f"{p['ip']}:{p['port']}"} for p in conf]
     st["savedAt"] = now_hkt().isoformat(timespec="seconds")
     st.setdefault("since", st["savedAt"])
+
+
+def rebuild(st, conf):
+    """按 conf 重建计数表，计数器从零开始。"""
+    apply(conf)
+    st["last"] = {}
+    st["boot_id"] = boot_id()
+
+
+def save_locked(conf=None):
+    conf = load_conf() if conf is None else conf
+    st = load_state()
+    cur = read_counters()
+    if cur is None:
+        warn("nftables 里没有计数表，按 proxies.conf 重新建表（这之前没存的计数已经没了）")
+        rebuild(st, conf)
+        cur = read_counters()
+        if cur is None:
+            warn("重新建表后还是读不到计数器")
+            sys.exit(1)
+    count(st, cur, [p["id"] for p in conf])
+    st["proxies"] = [{"id": p["id"], "name": p["name"], "address": f"{p['ip']}:{p['port']}" if p["family"] == "ip"
+                      else f"[{p['ip']}]:{p['port']}"} for p in conf]
     write_state(st)
+
+
+def save():
+    with locked():
+        save_locked()
+
+
+def reload():
+    """先按旧的代理把已有计数记下，再按新配置重建表（重建后计数器归零），再存一次。"""
+    with locked():
+        st = load_state()
+        cur = read_counters()
+        if cur is not None:
+            old = {p.get("id") for p in st["proxies"] if isinstance(p, dict)}
+            old |= {int(m.group(1)) for m in map(COUNTER.fullmatch, cur) if m}
+            count(st, cur, sorted(i for i in old if isinstance(i, int)))
+        conf = load_conf()
+        rebuild(st, conf)
+        write_state(st)
+        save_locked(conf)
 
 
 def fmt(n):
@@ -159,13 +239,7 @@ def days(n):
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
     if cmd == "apply":
-        save()  # 先把旧计数记下，再重建表（重建后计数器归零）
-        apply()
-        st = load_state()
-        st["last"] = {}
-        st["boot_id"] = boot_id()
-        write_state(st)
-        save()
+        reload()
     elif cmd == "save":
         save()
     elif cmd == "days":

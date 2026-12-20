@@ -71,9 +71,6 @@ struct ServerOverview: Hashable {
     var queueDepth: Int?
     var qps: Double?
     var qpsPeak: Double?
-    var tps: Double?
-    var errorRate: Double?
-    var sla: Double?
     var ttftP50: Int?
     var durationP50: Int?
     var requests: Int?
@@ -110,8 +107,16 @@ final class AdminStore {
     static let prefix = "ciallo-"
     private static let accessKey = "access", refreshKey = "refresh"
 
-    private(set) var signedIn = Keychain.get("access") != nil
+    private(set) var signedIn: Bool
     private(set) var email: String?
+    /// Counts sign-ins and sign-outs: a read that comes back under another one than it started in is dropped.
+    @ObservationIgnored private(set) var session = 0
+    /// The tokens as the keychain has them, read once at launch and written back only when they change.
+    @ObservationIgnored private var accessToken: String?
+    @ObservationIgnored private var refreshToken: String?
+    /// The renewal under way: callers meeting an expired token while it runs wait for it instead of renewing again
+    /// (each renewal turns the refresh token over, so only the first of several at once would succeed).
+    @ObservationIgnored private var renewal: Task<Renewal, Never>?
 
     private(set) var accounts: [ServerAccount] = []
     /// The server's accounts were read in full since signing in: only then is an account missing from them gone.
@@ -135,15 +140,20 @@ final class AdminStore {
     var message: String?
 
     private init() {
+        accessToken = Keychain.get(Self.accessKey)
+        refreshToken = Keychain.get(Self.refreshKey)
+        signedIn = accessToken != nil
         #if targetEnvironment(simulator)
         // For trying the pages in the simulator: an access token handed in at launch (no refresh token).
         if let token = ProcessInfo.processInfo.environment["SWAPDECK_ACCESS"], !token.isEmpty {
-            Keychain.set(Self.accessKey, token)
-            Keychain.set(Self.refreshKey, nil)
+            keep(access: token, refresh: nil)
             signedIn = true
         }
         #endif
     }
+
+    /// Whether a read begun under `session` may still write what it read.
+    func current(_ session: Int) -> Bool { signedIn && self.session == session }
 
     #if targetEnvironment(simulator)
     /// Made-up data for looking at the pages in the simulator (SWAPDECK_DEMO=1): nothing is read from a server.
@@ -151,7 +161,7 @@ final class AdminStore {
 
     func demo(email: String, accounts: [ServerAccount], group: Int, overview: ServerOverview, ranking: [ServerUserRank],
               recent: [ServerRequest], hourlyCost: [Date: Double]) {
-        signedIn = true; self.email = email
+        signedIn = true; session += 1; self.email = email
         self.accounts = accounts; accountsRead = true; chatGPTGroupID = group
         self.overview = overview; self.ranking = ranking
         rankingCost = ranking.reduce(0) { $0 + $1.cost }; rankingRequests = ranking.reduce(0) { $0 + $1.requests }
@@ -182,19 +192,20 @@ final class AdminStore {
     private func adopt(_ tokens: API.Tokens) async -> SignInStep {
         guard case .success(let me) = await API.call("user/profile", token: tokens.access) else { return .failed("读不到这个账号的资料") }
         guard me["role"] as? String == "admin" else { return .failed("这个账号不是站点管理员。") }
-        Keychain.set(Self.accessKey, tokens.access)
-        Keychain.set(Self.refreshKey, tokens.refresh)
+        renewal = nil
+        keep(access: tokens.access, refresh: tokens.refresh)
         email = me["email"] as? String
         signedIn = true
+        session += 1
         message = nil
         await refresh()
         return .done
     }
 
     func signOut() {
-        Keychain.set(Self.accessKey, nil)
-        Keychain.set(Self.refreshKey, nil)
-        signedIn = false; email = nil
+        renewal = nil
+        keep(access: nil, refresh: nil)
+        signedIn = false; session += 1; email = nil
         accounts = []; accountsRead = false; chatGPTGroupID = nil; overview = nil; overviewNote = nil
         ranking = []; rankingCost = 0; rankingRequests = 0; usersNote = nil; recent = []; hourlyCost = [:]
         refreshedAt = nil; message = nil
@@ -202,34 +213,83 @@ final class AdminStore {
         CheckStore.shared.clear()
     }
 
-    /// The access token, renewed first when `renew`; nil when signed out or it cannot be renewed.
-    func token(renew: Bool = false) async -> String? {
-        if !renew { return Keychain.get(Self.accessKey) }
-        guard let refresh = Keychain.get(Self.refreshKey), case .success(let renewed) = await API.refresh(refresh) else { return nil }
-        Keychain.set(Self.accessKey, renewed.access)
-        Keychain.set(Self.refreshKey, renewed.refresh ?? refresh)
-        return renewed.access
+    /// Writes the tokens to the keychain, each only when it changed.
+    private func keep(access: String?, refresh: String?) {
+        if access != accessToken { accessToken = access; Keychain.set(Self.accessKey, access) }
+        if refresh != refreshToken { refreshToken = refresh; Keychain.set(Self.refreshKey, refresh) }
     }
 
-    /// An admin call; an expired access token is renewed once, and signing in again is asked for when it cannot be.
-    func api(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<[String: Any], API.Failure> {
-        for renew in [false, true] {
-            guard let token = await token(renew: renew) else { break }
-            let result = await API.call(path, method: method, query: query, body: body, token: token)
-            guard case .failure(let failure) = result, failure.status == 401 else { return result }
+    /// The access token as kept; nil when signed out.
+    var token: String? { accessToken }
+
+    enum Renewal {
+        case renewed(String)
+        /// The site turned the refresh token down (or there is none): signing in again is the only way.
+        case rejected
+        /// It could not be asked (offline, timed out, a server error): the tokens are kept for the next try.
+        case failed(API.Failure)
+    }
+
+    /// A new access token in place of `stale`, the one a call was just turned away with. Already renewed since
+    /// then, the newer one is handed back; one renewal at a time, the others waiting for it. Only the site's
+    /// refusal of the refresh token signs out.
+    func renew(after stale: String) async -> Renewal {
+        if let access = accessToken, access != stale { return .renewed(access) }
+        if let renewal { return await renewal.value }
+        let session = self.session
+        let task = Task { () -> Renewal in
+            guard let refresh = self.refreshToken else {
+                if self.current(session) { self.expired() }
+                return .rejected
+            }
+            let result = await API.refresh(refresh)
+            // Signed out, or in as someone else, meanwhile: nothing of this is kept.
+            guard self.current(session) else { return .failed(API.Failure(status: 401, message: "登录已失效")) }
+            switch result {
+            case .success(let renewed):
+                self.keep(access: renewed.access, refresh: renewed.refresh ?? refresh)
+                return .renewed(renewed.access)
+            case .failure(let failure) where failure.status == 401 || failure.status == 400:
+                self.expired()
+                return .rejected
+            case .failure(let failure):
+                return .failed(failure)
+            }
         }
-        expired()
-        return .failure(API.Failure(status: 401, message: "登录已失效，请重新登录。"))
+        renewal = task
+        let result = await task.value
+        if renewal == task { renewal = nil }
+        return result
+    }
+
+    private static let signInAgain = API.Failure(status: 401, message: "登录已失效，请重新登录。")
+
+    /// An admin call; an expired access token is renewed once, and signing in again is asked for when the site
+    /// refuses to renew it. A renewal that could not be asked leaves the tokens as they are.
+    func api(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<[String: Any], API.Failure> {
+        guard let token = accessToken else { return .failure(Self.signInAgain) }
+        let result = await API.call(path, method: method, query: query, body: body, token: token)
+        guard case .failure(let failure) = result, failure.status == 401 else { return result }
+        switch await renew(after: token) {
+        case .renewed(let fresh):
+            let again = await API.call(path, method: method, query: query, body: body, token: fresh)
+            if case .failure(let failure) = again, failure.status == 401 { expired(); return .failure(Self.signInAgain) }
+            return again
+        case .rejected: return .failure(Self.signInAgain)
+        case .failed(let failure): return .failure(failure)
+        }
     }
 
     /// A call to the recorder or check service beside the relay (`checks/…` for the latter); renewed once like `api`.
     func swapdeck(_ path: String, method: String? = nil, query: [URLQueryItem]? = nil, body: Any? = nil) async -> Result<Data, API.Failure> {
-        for renew in [false, true] {
-            guard let token = await token(renew: renew) else { break }
-            let result = await API.swapdeck(path, method: method, query: query, body: body, token: token)
-            guard case .failure(let failure) = result, failure.status == 401 else { return result }
+        guard let token = accessToken else { return .failure(Self.signInAgain) }
+        let result = await API.swapdeck(path, method: method, query: query, body: body, token: token)
+        guard case .failure(let failure) = result, failure.status == 401 else { return result }
+        switch await renew(after: token) {
+        case .renewed(let fresh): return await API.swapdeck(path, method: method, query: query, body: body, token: fresh)
+        case .rejected: return .failure(Self.signInAgain)
+        case .failed(let failure): return .failure(failure)
         }
-        return .failure(API.Failure(status: 401, message: "登录已失效，请重新登录。"))
     }
 
     /// The check service, signed in as this admin.
@@ -257,10 +317,12 @@ final class AdminStore {
         #endif
         if refreshing { again = true; return }
         refreshing = true
+        message = nil
         defer { refreshing = false; refreshedAt = Date() }
         repeat {
             again = false
-            if email == nil, case .success(let me) = await api("user/profile") { email = me["email"] as? String }
+            let session = self.session
+            if email == nil, case .success(let me) = await api("user/profile"), current(session) { email = me["email"] as? String }
             async let a: Void = loadAccounts()
             async let b: Void = loadOverview()
             async let c: Void = loadUsers()
@@ -279,8 +341,9 @@ final class AdminStore {
 
     /// What the server's recorder read since last time.
     private func loadHistory() async {
-        let history = UsageHistory.shared
-        guard case .success(let data) = await swapdeck("history", query: [URLQueryItem(name: "since", value: API.iso(history.cursor))]) else { return }
+        let history = UsageHistory.shared, session = self.session
+        guard case .success(let data) = await swapdeck("history", query: [URLQueryItem(name: "since", value: API.iso(history.cursor))]),
+              current(session) else { return }
         guard let reply = UsageHistory.reply(data) else { return }
         history.merge(reply)
         if reply.failures >= 3 {
@@ -290,13 +353,15 @@ final class AdminStore {
 
     /// Finds the ChatGPT group by name, whatever its case. A failed read keeps what was found before.
     private func loadGroups() async {
-        guard case .success(let data) = await api("admin/groups/all") else { return }
+        let session = self.session
+        guard case .success(let data) = await api("admin/groups/all"), current(session) else { return }
         chatGPTGroupID = API.list(data)
             .first { ($0["name"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() == "chatgpt" }
             .flatMap { API.int($0["id"]) }
     }
 
     private func loadAccounts() async {
+        let session = self.session
         var rows: [[String: Any]] = []
         for page in 1...10 {
             let query = [URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "page_size", value: "100")]
@@ -306,7 +371,7 @@ final class AdminStore {
                 rows += items
                 if items.count < 100 { break } else { continue }
             case .failure(let failure):
-                if failure.status != 401 { message = "读取账号失败：\(failure.message)" }
+                if failure.status != 401, current(session) { message = "读取账号失败：\(failure.message)" }
                 return
             }
             break
@@ -318,26 +383,41 @@ final class AdminStore {
         async let busy = api("admin/ops/concurrency")
         let read = list
         async let cycles = loadCycles(read)
-        let usageMap = (try? await usage.get())?["usage"] as? [String: Any] ?? [:]
-        let todayMap = (try? await today.get())?["stats"] as? [String: Any] ?? [:]
-        let busyMap = (try? await busy.get())?["account"] as? [String: Any] ?? [:]
-        let cycleMap = await cycles
+        // A batch that could not be read keeps what the last read gave each account, rather than blanking it.
+        let usageMap = (try? await usage.get()).map { $0["usage"] as? [String: Any] ?? [:] }
+        let todayMap = (try? await today.get()).map { $0["stats"] as? [String: Any] ?? [:] }
+        let busyMap = (try? await busy.get()).map { $0["account"] as? [String: Any] ?? [:] }
+        let cycleRead = await cycles
+        guard current(session) else { return }
+        let before = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for i in list.indices {
-            let key = String(list[i].id)
-            if let info = usageMap[key] as? [String: Any] {
-                list[i].fiveHour = Self.window(info["five_hour"])
-                list[i].sevenDay = Self.window(info["seven_day"])
+            let key = String(list[i].id), old = before[list[i].id]
+            if let usageMap {
+                if let info = usageMap[key] as? [String: Any] {
+                    list[i].fiveHour = Self.window(info["five_hour"])
+                    list[i].sevenDay = Self.window(info["seven_day"])
+                }
+            } else {
+                list[i].fiveHour = old?.fiveHour; list[i].sevenDay = old?.sevenDay
             }
-            if let stats = todayMap[key] as? [String: Any] {
-                list[i].todayRequests = API.int(stats["requests"])
-                list[i].todayTokens = API.int(stats["tokens"])
-                list[i].todayCost = API.number(stats["cost"])
+            if let todayMap {
+                if let stats = todayMap[key] as? [String: Any] {
+                    list[i].todayRequests = API.int(stats["requests"])
+                    list[i].todayTokens = API.int(stats["tokens"])
+                    list[i].todayCost = API.number(stats["cost"])
+                }
+            } else {
+                list[i].todayRequests = old?.todayRequests; list[i].todayTokens = old?.todayTokens; list[i].todayCost = old?.todayCost
             }
-            if let load = busyMap[key] as? [String: Any] {
-                list[i].inUse = API.int(load["current_in_use"])
-                list[i].capacity = API.int(load["max_capacity"])
+            if let busyMap {
+                if let load = busyMap[key] as? [String: Any] {
+                    list[i].inUse = API.int(load["current_in_use"])
+                    list[i].capacity = API.int(load["max_capacity"])
+                }
+            } else {
+                list[i].inUse = old?.inUse; list[i].capacity = old?.capacity
             }
-            list[i].cycle = cycleMap[list[i].id]
+            list[i].cycle = cycleRead.failed.contains(list[i].id) ? old?.cycle : cycleRead.found[list[i].id]
         }
         accounts = list
         accountsRead = true
@@ -345,7 +425,10 @@ final class AdminStore {
     }
 
     private func loadOverview() async {
-        switch await api("admin/ops/dashboard/overview") {
+        let session = self.session
+        let result = await api("admin/ops/dashboard/overview")
+        guard current(session) else { return }
+        switch result {
         case .success(let data):
             let system = data["system_metrics"] as? [String: Any] ?? [:]
             let qps = data["qps"] as? [String: Any] ?? [:]
@@ -357,8 +440,6 @@ final class AdminStore {
                 dbOK: system["db_ok"] as? Bool, redisOK: system["redis_ok"] as? Bool,
                 queueDepth: API.int(system["concurrency_queue_depth"]),
                 qps: API.number(qps["current"]), qpsPeak: API.number(qps["peak"]),
-                tps: API.number((data["tps"] as? [String: Any])?["current"]),
-                errorRate: API.number(data["error_rate"]), sla: API.number(data["sla"]),
                 ttftP50: API.int((data["ttft"] as? [String: Any])?["p50_ms"]),
                 durationP50: API.int((data["duration"] as? [String: Any])?["p50_ms"]),
                 requests: API.int(data["request_count_total"]), tokens: API.int(data["token_consumed"]))
@@ -376,7 +457,8 @@ final class AdminStore {
         let end = Date(), start = end.addingTimeInterval(-89 * 86400)
         let query = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
                      URLQueryItem(name: "granularity", value: "hour"), URLQueryItem(name: "timezone", value: Self.databaseZone.identifier)]
-        guard case .success(let data) = await api("admin/dashboard/trend", query: query) else { return }
+        let session = self.session
+        guard case .success(let data) = await api("admin/dashboard/trend", query: query), current(session) else { return }
         var out: [Date: Double] = [:]
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = Self.databaseZone
         for row in data["trend"] as? [[String: Any]] ?? [] {
@@ -401,7 +483,7 @@ final class AdminStore {
         #if targetEnvironment(simulator)
         if Self.demoMode { return }
         #endif
-        let days = rankDays
+        let days = rankDays, session = self.session
         let day = Self.dayFormatter()
         let end = Date(), start = Calendar.current.date(byAdding: .day, value: -(days - 1), to: end) ?? end
         let range = [URLQueryItem(name: "start_date", value: day.string(from: start)), URLQueryItem(name: "end_date", value: day.string(from: end)),
@@ -410,6 +492,7 @@ final class AdminStore {
         async let logs = api("admin/usage", query: [URLQueryItem(name: "page", value: "1"), URLQueryItem(name: "page_size", value: "40"),
                                                     URLQueryItem(name: "timezone", value: TimeZone.current.identifier)])
         let ranked = await rank
+        guard current(session) else { return }
         if days == rankDays {
             switch ranked {
             case .success(let data):
@@ -429,7 +512,7 @@ final class AdminStore {
                 usersNote = "读取用户失败：\(failure.message)，下面是上次读到的。"
             }
         }
-        if case .success(let data) = await logs {
+        if case .success(let data) = await logs, current(session) {
             recent = API.list(data).compactMap { row in
                 guard let id = API.int(row["id"]), let at = API.date(row["created_at"]) else { return nil }
                 let user = row["user"] as? [String: Any]
@@ -442,8 +525,6 @@ final class AdminStore {
             }
         }
     }
-
-    func account(_ id: Int) -> ServerAccount? { accounts.first { $0.id == id } }
 
     // MARK: Parsing
 
@@ -478,13 +559,14 @@ final class AdminStore {
         return start
     }
 
-    /// What each account served since its `cycleStart`, by whole days in this phone's time zone.
-    private func loadCycles(_ list: [ServerAccount]) async -> [Int: ServerUsage] {
+    /// What each account served since its `cycleStart`, by whole days in this phone's time zone, and the accounts
+    /// whose read failed. A few reads at a time, not one per account all at once.
+    private func loadCycles(_ list: [ServerAccount]) async -> (found: [Int: ServerUsage], failed: Set<Int>) {
         let day = Self.dayFormatter()
         let today = day.string(from: Date()), zone = TimeZone.current.identifier
         let asks: [(Int, String)] = list.compactMap { account in Self.cycleStart(account).map { (account.id, day.string(from: $0)) } }
         return await withTaskGroup(of: (Int, ServerUsage?).self) { group in
-            for (id, start) in asks {
+            func ask(_ id: Int, _ start: String) {
                 group.addTask { @MainActor in
                     let query = [URLQueryItem(name: "account_id", value: String(id)), URLQueryItem(name: "start_date", value: start),
                                  URLQueryItem(name: "end_date", value: today), URLQueryItem(name: "timezone", value: zone)]
@@ -493,11 +575,18 @@ final class AdminStore {
                                             cost: API.number(data["total_account_cost"]) ?? API.number(data["total_cost"]) ?? 0))
                 }
             }
-            var found: [Int: ServerUsage] = [:]
-            for await (id, usage) in group { if let usage { found[id] = usage } }
-            return found
+            var pending = asks[...]
+            for _ in 0..<Self.cycleReads { if let (id, start) = pending.popFirst() { ask(id, start) } }
+            var found: [Int: ServerUsage] = [:], failed = Set<Int>()
+            for await (id, usage) in group {
+                if let usage { found[id] = usage } else { failed.insert(id) }
+                if let (id, start) = pending.popFirst() { ask(id, start) }
+            }
+            return (found, failed)
         }
     }
+
+    private static let cycleReads = 5
 
     private static func window(_ value: Any?) -> ServerWindow? {
         guard let w = value as? [String: Any] else { return nil }
@@ -559,7 +648,7 @@ final class AdminStore {
     /// its 5-hour and 7-day auto-pause is switched off so it can be checked whatever its usage; back in, the
     /// auto-pause is on again. Bulk update merges `extra` key by key rather than replacing it.
     func setInChatGPT(_ account: ServerAccount, _ on: Bool) async -> String? {
-        let verb = on ? "放回 ChatGPT 分组失败：" : "移出 ChatGPT 分组失败："
+        let verb = on ? "放回 ChatGPT 分组失败：" : "移出 ChatGPT 分组失败：", session = self.session
         guard let group = chatGPTGroupID else { return verb + "服务器上没有 ChatGPT 分组" }
         var ids = account.groupIDs.filter { $0 != group }
         if on { ids.append(group) }
@@ -577,16 +666,18 @@ final class AdminStore {
                 return verb + (reason ?? "服务器没有改成")
             }
         }
-        if let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].groupIDs = ids; accounts[i].autoPauseOff = !on }
+        if current(session), let i = accounts.firstIndex(where: { $0.id == account.id }) { accounts[i].groupIDs = ids; accounts[i].autoPauseOff = !on }
         return nil
     }
 
     /// Deletes an upstream account from the server, with the group and key opened to check it. Returns what
     /// went wrong, or nil.
     func deleteAccount(_ account: ServerAccount) async -> String? {
+        let session = self.session
         if case .failure(let failure) = await api("admin/accounts/\(account.id)", method: "DELETE") {
             return "删除账号失败：\(failure.message)"
         }
+        guard current(session) else { return nil }
         accounts.removeAll { $0.id == account.id }
         let name = Self.prefix + String(account.id)
         for item in await ownKeys() where item["name"] as? String == name {
@@ -624,13 +715,11 @@ final class UsageHistory {
 
     struct Reply {
         var records: [Record]
-        var polledAt: Date?
         var failures: Int
         var error: String?
     }
 
     private(set) var byAccount: [Int: [Record]] = [:]
-    private(set) var polledAt: Date?
     private var newest: Date?
     private static let kept: TimeInterval = 35 * 86400
 
@@ -639,12 +728,12 @@ final class UsageHistory {
     /// Where the next read starts: after the newest reading here, or 5 weeks back the first time.
     var cursor: Date { newest ?? Date().addingTimeInterval(-Self.kept) }
 
-    func clear() { byAccount = [:]; newest = nil; polledAt = nil }
+    func clear() { byAccount = [:]; newest = nil }
 
     #if targetEnvironment(simulator)
     func demo(_ records: [Record]) {
         byAccount = Dictionary(grouping: records, by: \.id).mapValues { $0.sorted { $0.time < $1.time } }
-        newest = records.map(\.time).max(); polledAt = newest
+        newest = records.map(\.time).max()
     }
     #endif
 
@@ -659,22 +748,31 @@ final class UsageHistory {
             guard let id = API.int(row["id"]), let time = API.date(row["time"]) else { return nil }
             return Record(time: time, id: id, fiveHour: window(row["fiveHour"]), sevenDay: window(row["sevenDay"]))
         }
-        return Reply(records: records, polledAt: API.date(object["polledAt"]), failures: API.int(object["failures"]) ?? 0,
+        return Reply(records: records, failures: API.int(object["failures"]) ?? 0,
                      error: (object["error"] as? String).flatMap { $0.isEmpty ? nil : $0 })
     }
 
+    /// Adds what is new, and lets go of what is older than 5 weeks for every account, not only those that had
+    /// something new.
     func merge(_ reply: Reply) {
-        polledAt = reply.polledAt
-        guard let latest = reply.records.map(\.time).max() else { return }
         let since = Date().addingTimeInterval(-Self.kept)
         var added: [Int: [Record]] = [:]
         for record in reply.records where record.time > since { added[record.id, default: []].append(record) }
-        var next = byAccount
+        var next = byAccount, changed = false
         for (id, records) in added {
             let known = Set((next[id] ?? []).map(\.time))
-            next[id] = ((next[id] ?? []) + records.filter { !known.contains($0.time) }).filter { $0.time > since }.sorted { $0.time < $1.time }
+            let fresh = records.filter { !known.contains($0.time) }
+            guard !fresh.isEmpty else { continue }
+            next[id] = ((next[id] ?? []) + fresh).sorted { $0.time < $1.time }
+            changed = true
         }
-        byAccount = next
-        newest = max(newest ?? .distantPast, latest)
+        // Each account's records are in time order: one whose oldest is still inside the 5 weeks has nothing to drop.
+        for (id, records) in next where (records.first?.time ?? .distantFuture) <= since {
+            let kept = records.filter { $0.time > since }
+            next[id] = kept.isEmpty ? nil : kept
+            changed = true
+        }
+        if changed { byAccount = next }
+        if let latest = reply.records.map(\.time).max() { newest = max(newest ?? .distantPast, latest) }
     }
 }

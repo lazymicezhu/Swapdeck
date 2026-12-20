@@ -60,11 +60,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            // Codex talks to the relay through this app; quitting would cut it off.
-            guard CodexStore.shared.active?.kind == .relay, AppActivity.isRunning(AppActivity.codexBundle) else { return .terminateNow }
+            // Codex talks to the relay through this app; quitting would cut it off. A direct relay doesn't need it.
+            guard let active = CodexStore.shared.active, active.kind == .relay, !active.connectsDirectly,
+                  AppActivity.isRunning(AppActivity.codexBundle) else { return .terminateNow }
             let alert = NSAlert()
             alert.messageText = "退出后 Codex 将连不上中转"
-            alert.informativeText = "Codex 正经切号的本机转发使用「\(CodexStore.shared.active?.displayName ?? "中转")」。退出切号后，Codex 的提问会失败，直到再次打开切号。"
+            alert.informativeText = "Codex 正经切号的本机转发使用「\(active.displayName)」。退出切号后，Codex 的提问会失败，直到再次打开切号。"
             alert.addButton(withTitle: "仍然退出")
             alert.addButton(withTitle: "取消")
             return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
@@ -317,12 +318,12 @@ enum YuliangImport {
         defaults.set(true, forKey: "import.yuliang.done")
         let yuliang = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Yuliang", isDirectory: true)
-        let secrets = (readJSON(yuliang.appendingPathComponent("Secrets/credentials.json"))?["values"] as? [String: String]) ?? [:]
+        let secrets = (JSON.object(at: yuliang.appendingPathComponent("Secrets/credentials.json"))?["values"] as? [String: String]) ?? [:]
         var values: [String: String?] = [:]
 
         // Claude relays (余量 calls them providers).
         if !FileManager.default.fileExists(atPath: Disk.url("claude-providers.json").path),
-           let file = readJSON(yuliang.appendingPathComponent("providers.json")), let list = file["providers"] as? [[String: Any]] {
+           let file = JSON.object(at: yuliang.appendingPathComponent("providers.json")), let list = file["providers"] as? [[String: Any]] {
             let providers: [ClaudeProvider] = list.compactMap { item in
                 guard let idText = item["id"] as? String, let id = UUID(uuidString: idText) else { return nil }
                 var provider = ClaudeProvider(id: id, name: item["name"] as? String ?? "", baseURL: item["baseURL"] as? String ?? "")
@@ -353,16 +354,11 @@ enum YuliangImport {
         defaults.set(true, forKey: "import.yuliang.access")
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Yuliang/Secrets/credentials.json")
-        let secrets = (readJSON(url)?["values"] as? [String: String]) ?? [:]
+        let secrets = (JSON.object(at: url)?["values"] as? [String: String]) ?? [:]
         var values: [String: String?] = [:]
         for provider in ClaudeStore.shared.providers where Secrets.get(provider.accessAccount) == nil {
             if let token = secrets["relay.access.\(provider.id.uuidString)"] { values[provider.accessAccount] = token }
         }
         if !values.isEmpty { try? Secrets.set(values) }
-    }
-
-    private static func readJSON(_ url: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 }

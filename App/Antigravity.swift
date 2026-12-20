@@ -15,7 +15,6 @@ struct AGStatus: Codable {
     var plan: String?
     var groups: [AGGroup]
     var readAt: Date
-    var viaOAuth = false
 }
 
 struct AGError: Error {
@@ -25,7 +24,6 @@ struct AGError: Error {
 /// Probes the local Antigravity language_server discovered under ~/.gemini/*/daemon/*.json.
 enum AGLocal {
     struct Endpoint: Sendable {
-        let pid: Int32
         let httpPort: Int
         let csrfToken: String
         let modified: Date
@@ -64,7 +62,7 @@ enum AGLocal {
                 guard pid > 0, port > 0 else { continue }
                 guard kill(pid, 0) == 0 || errno == EPERM else { continue }
                 let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                found.append(Endpoint(pid: pid, httpPort: port, csrfToken: csrf, modified: mtime))
+                found.append(Endpoint(httpPort: port, csrfToken: csrf, modified: mtime))
             }
         }
         return found.sorted { $0.modified > $1.modified }
@@ -111,7 +109,7 @@ enum AGLocal {
                     plan = desc
                 }
             }
-            return .success(AGStatus(email: email, plan: plan, groups: groups, readAt: Date(), viaOAuth: false))
+            return .success(AGStatus(email: email, plan: plan, groups: groups, readAt: Date()))
         }
         return .failure(AGError(message: "读不到 Antigravity 的额度"))
     }
@@ -147,13 +145,15 @@ enum AGLocal {
         }
     }
 
+    private static let basicISO8601: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f
+    }()
+    private static let fractionalISO8601: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+
     static func parseISO8601(_ string: String) -> Date? {
-        let basic = ISO8601DateFormatter()
-        basic.formatOptions = [.withInternetDateTime]
-        if let date = basic.date(from: string) { return date }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: string)
+        basicISO8601.date(from: string) ?? fractionalISO8601.date(from: string)
     }
 }
 

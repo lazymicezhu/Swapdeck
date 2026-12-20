@@ -122,7 +122,7 @@ enum Sub2API {
                 return Record(id: id, at: at, model: row["model"] as? String ?? "—",
                               input: int(row["input_tokens"]) ?? 0, output: int(row["output_tokens"]) ?? 0,
                               cached: int(row["cache_read_tokens"]) ?? 0,
-                              cost: number(row["actual_cost"]) ?? number(row["total_cost"]) ?? 0)
+                              cost: JSON.number(row["actual_cost"]) ?? JSON.number(row["total_cost"]) ?? 0)
             })
         case .failure(let failure): return .failure(failure)
         }
@@ -236,10 +236,4 @@ enum Sub2API {
         return nil
     }
 
-    static func number(_ value: Any?) -> Double? {
-        if let d = value as? Double { return d }
-        if let i = value as? Int { return Double(i) }
-        if let s = value as? String { return Double(s) }
-        return nil
-    }
 }

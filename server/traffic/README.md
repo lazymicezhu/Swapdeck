@@ -22,3 +22,5 @@ systemctl enable --now proxy-traffic.service proxy-traffic-save.timer
 - `proxy-traffic`：各代理累计和今日流量。
 - `proxy-traffic days 7`：最近 7 天按日列出。
 - 加减代理：改 `/etc/proxy-traffic/proxies.conf` 后跑 `proxy-traffic apply`（先存当前计数再重建规则，已记的数不丢）。
+- `proxies.conf` 里写错的行会报出行号后跳过（`journalctl -u proxy-traffic -u proxy-traffic-save` 能看到）；IP 可以是 IPv6。
+- 计数表被删掉（比如有人 `nft flush ruleset`）时，下一次 `save` 会按 `proxies.conf` 重新建表，日志里记一条。

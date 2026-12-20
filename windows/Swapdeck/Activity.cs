@@ -12,9 +12,15 @@ public static class Activity
         var root = codex ? Path.Combine(paths.Codex, "sessions") : Path.Combine(paths.Home, ".claude", "projects");
         foreach (var path in Logs(root, DateTime.Now.AddHours(-6)))
         {
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            file.Position = Math.Max(0, file.Length - 262144); using var reader = new StreamReader(file);
-            var lines = reader.ReadToEnd().Split('\n'); bool decided = false;
+            string tail;
+            try
+            {
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                file.Position = Math.Max(0, file.Length - 262144); using var reader = new StreamReader(file);
+                tail = reader.ReadToEnd();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }   // 刚被删掉或没权限读：跳过这个文件
+            var lines = tail.Split('\n'); bool decided = false;
             foreach (var line in lines.Reverse())
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;

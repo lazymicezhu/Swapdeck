@@ -103,7 +103,7 @@ def toml_string(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def codex_prepare(target, home):
+def codex_prepare():
     """用本机的 ~/.codex（不设 CODEX_HOME），和桌面版同一份登录和配置；token 刷新也直接写回那里。"""
     env = dict(os.environ)
     for key in list(env):
@@ -252,19 +252,21 @@ def run_fingerprint(target, requested, ask, env, work):
 def run(target):
     cli = target["cli"]
     requested = target[cli]["model"]
-    home = Path(tempfile.mkdtemp(prefix="swapdeck-fp-home-"))
+    # 临时配置目录只有 Claude 线路要（CLAUDE_CONFIG_DIR）；Codex 直接用本机的 ~/.codex。
+    home = Path(tempfile.mkdtemp(prefix="swapdeck-fp-home-")) if cli == "claude" else None
     work = Path(tempfile.mkdtemp(prefix="swapdeck-fp-work-"))
     try:
         if cli == "claude":
             env, ask = claude_prepare(target, home), claude_ask
         else:
-            env, ask = codex_prepare(target, home), codex_ask
+            env, ask = codex_prepare(), codex_ask
         if target.get("kind") == "ciallo":
             run_ciallo(target, requested, ask, env, work)
         else:
             run_fingerprint(target, requested, ask, env, work)
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        if home is not None:
+            shutil.rmtree(home, ignore_errors=True)
         shutil.rmtree(work, ignore_errors=True)
     emit({"type": "finished"})
 

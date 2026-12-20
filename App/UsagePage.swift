@@ -46,6 +46,10 @@ struct UsagePage: View {
             out.append((provider.id, provider.displayName, provider.subscription == true || claude.quotas[provider.id] != nil ? "订阅" : "中转", .claude,
                         usage.daily(relay: provider.id, ratio: provider.usd(1, cnyPerUSD: rate))))
         }
+        for provider in claude.retired where !claude.providers.contains(where: { $0.id == provider.id }) {
+            let days = usage.daily(relay: provider.id, ratio: provider.usd(1, cnyPerUSD: rate))
+            if !days.isEmpty { out.append((provider.id, provider.displayName, provider.subscription == true ? "订阅" : "中转", .claude, days)) }
+        }
         for profile in codex.profiles {
             switch profile.kind {
             case .official:
@@ -53,6 +57,19 @@ struct UsagePage: View {
             case .relay:
                 out.append((profile.id, profile.displayName, "中转", .codex, usage.daily(relay: profile.id, ratio: profile.usd(1, cnyPerUSD: rate))))
             }
+        }
+        // A deleted ChatGPT account logged in again has the same account id: its days already show under the new profile.
+        var shownAccounts = Set(codex.profiles.compactMap(\.accountID))
+        for profile in codex.retired where !codex.profiles.contains(where: { $0.id == profile.id }) {
+            let days: [String: Double]
+            switch profile.kind {
+            case .official:
+                guard let account = profile.accountID, shownAccounts.insert(account).inserted else { continue }
+                days = usage.daily(account: profile.accountID)
+            case .relay:
+                days = usage.daily(relay: profile.id, ratio: profile.usd(1, cnyPerUSD: rate))
+            }
+            if !days.isEmpty { out.append((profile.id, profile.displayName, profile.kind == .official ? "订阅" : "中转", .codex, days)) }
         }
         if antigravity.status != nil || !usage.agyDaily.isEmpty {
             out.append((Self.agyLineID, antigravity.status?.email ?? "Antigravity", "订阅", .agy, usage.agyDaily))
@@ -372,48 +389,13 @@ private struct SpendCard: View {
                 .clipped()
             }
             .padding(.top, 14)
-            chart(buckets, picked: picked)
-            stylePicker
+            bars(buckets, picked: picked)
         }
         .foregroundStyle(Palette.inkText)
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Palette.ink))
         .onChange(of: range) { hovered = nil }
-    }
-
-    // MARK: Chart styles (trial: several side by side, to pick one)
-
-    enum ChartStyle: String, CaseIterable { case bars = "柱状", labeled = "标注", calendar = "日历", curve = "曲线", strip = "色带" }
-    @AppStorage("usageChartStyle") private var style = ChartStyle.bars
-
-    private var stylePicker: some View {
-        HStack(spacing: 4) {
-            ForEach(ChartStyle.allCases, id: \.self) { item in
-                Button { withAnimation(.snappy(duration: 0.2)) { style = item; hovered = nil } } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 10.5, weight: item == style ? .semibold : .regular))
-                        .foregroundStyle(item == style ? Palette.inkText : Palette.inkMuted)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Capsule().fill(Palette.inkText.opacity(item == style ? 0.14 : 0)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 12)
-    }
-
-    @ViewBuilder private func chart(_ buckets: [Bucket], picked: Int?) -> some View {
-        switch style {
-        case .bars: bars(buckets, picked: picked, labeled: false)
-        case .labeled: bars(buckets, picked: picked, labeled: true)
-        // The calendar is for days; 全部 (weeks or months) keeps the bars.
-        case .calendar: if range == .all { bars(buckets, picked: picked, labeled: true) } else { calendar(buckets, picked: picked) }
-        case .curve: curve(buckets, picked: picked)
-        case .strip: strip(buckets, picked: picked)
-        }
     }
 
     private func axis(_ buckets: [Bucket]) -> some View {
@@ -453,17 +435,6 @@ private struct SpendCard: View {
             .allowsHitTesting(false)
     }
 
-    /// 1 to 4 by where the value ranks among the days that spent something (0: nothing), so one huge day is
-    /// just the darkest step and doesn't wash out the rest.
-    private static func level(_ value: Double, _ busy: [Double]) -> Int {
-        guard value > 0, !busy.isEmpty else { return 0 }
-        return min(4, 1 + busy.filter { $0 < value }.count * 4 / busy.count)
-    }
-
-    private static func heat(_ level: Int) -> Color {
-        level == 0 ? Palette.inkText.opacity(0.07) : Palette.link.opacity([0.24, 0.45, 0.68, 0.95][level - 1])
-    }
-
     private static func short(_ value: Double) -> String {
         if value >= 1000 { return String(format: "$%.1fk", value / 1000) }
         if value >= 10 { return String(format: "$%.0f", value) }
@@ -471,8 +442,8 @@ private struct SpendCard: View {
         return "<$0.1"
     }
 
-    /// Stacked bars by line, on the capped scale. Labeled: a dashed daily-average line, and a tag over the pointed-at bar.
-    private func bars(_ buckets: [Bucket], picked: Int?, labeled: Bool) -> some View {
+    /// Stacked bars by line, on the capped scale, with a dashed daily-average line and a tag over the pointed-at bar.
+    private func bars(_ buckets: [Bucket], picked: Int?) -> some View {
         let sums = buckets.map { $0.values.reduce(0, +) }
         let top = Self.ceiling(sums)
         let count = buckets.count
@@ -506,191 +477,28 @@ private struct SpendCard: View {
                     }
                 }
                 .frame(width: geo.size.width, height: 60, alignment: .bottom)
-                if labeled {
-                    if average > 0 {
-                        let y = 60 - 60 * min(average, top) / top
-                        Path { $0.move(to: CGPoint(x: 0, y: y)); $0.addLine(to: CGPoint(x: geo.size.width, y: y)) }
-                            .stroke(Palette.inkText.opacity(0.45), style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
-                            .allowsHitTesting(false)
-                        Text("日均 " + Self.short(average))
-                            .font(.system(size: 9.5)).monospacedDigit().foregroundStyle(Palette.inkMuted)
-                            .fixedSize()
-                            .position(x: geo.size.width - 24, y: max(6, y - 7))
-                            .opacity(picked == nil ? 1 : 0)
-                            .allowsHitTesting(false)
-                    }
-                    if let picked {
-                        let slot = geo.size.width / CGFloat(count)
-                        let height = 60 * min(sums[picked], top) / top
-                        tag("\(buckets[picked].label) \(Fmt.money(sums[picked], 2))",
-                            x: slot * (CGFloat(picked) + 0.5), y: max(8, 60 - height - 10), width: geo.size.width)
-                    }
+                if average > 0 {
+                    let y = 60 - 60 * min(average, top) / top
+                    Path { $0.move(to: CGPoint(x: 0, y: y)); $0.addLine(to: CGPoint(x: geo.size.width, y: y)) }
+                        .stroke(Palette.inkText.opacity(0.45), style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
+                        .allowsHitTesting(false)
+                    Text("日均 " + Self.short(average))
+                        .font(.system(size: 9.5)).monospacedDigit().foregroundStyle(Palette.inkMuted)
+                        .fixedSize()
+                        .position(x: geo.size.width - 24, y: max(6, y - 7))
+                        .opacity(picked == nil ? 1 : 0)
+                        .allowsHitTesting(false)
+                }
+                if let picked {
+                    let slot = geo.size.width / CGFloat(count)
+                    let height = 60 * min(sums[picked], top) / top
+                    tag("\(buckets[picked].label) \(Fmt.money(sums[picked], 2))",
+                        x: slot * (CGFloat(picked) + 0.5), y: max(8, 60 - height - 10), width: geo.size.width)
                 }
               }
               .frame(width: geo.size.width, height: 60)
               .contentShape(Rectangle())
               .onContinuousHover { hover($0, width: geo.size.width, count: count) }
-            }
-            .frame(height: 60)
-            axis(buckets)
-        }
-        .padding(.top, 16)
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-
-    /// Month-style grid, Monday first: one cell a day, its shade by rank, the day of month and the amount written in.
-    private func calendar(_ buckets: [Bucket], picked: Int?) -> some View {
-        let sums = buckets.map { $0.values.reduce(0, +) }
-        let busy = sums.filter { $0 > 0 }
-        let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
-        let count = buckets.count
-        let first = cal.date(byAdding: .day, value: 1 - count, to: today)!
-        let offset = (cal.component(.weekday, from: first) + 5) % 7
-        let rows = (offset + count + 6) / 7
-        return VStack(spacing: 4) {
-            HStack(spacing: 4) {
-                ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { Text($0).frame(maxWidth: .infinity) }
-            }
-            .font(.system(size: 10)).foregroundStyle(Palette.inkMuted)
-            ForEach(0..<rows, id: \.self) { row in
-                HStack(spacing: 4) {
-                    ForEach(0..<7, id: \.self) { column in
-                        let index = row * 7 + column - offset
-                        if index >= 0 && index < count {
-                            let date = cal.date(byAdding: .day, value: index - count + 1, to: today)!
-                            let day = cal.component(.day, from: date)
-                            let level = Self.level(sums[index], busy)
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(day == 1 ? "\(cal.component(.month, from: date))/1" : "\(day)")
-                                    .font(.system(size: 9)).foregroundStyle(Palette.inkText.opacity(level >= 3 ? 0.75 : 0.5))
-                                Spacer(minLength: 0)
-                                Text(sums[index] > 0 ? Self.short(sums[index]) : " ")
-                                    .font(.system(size: 10, weight: .semibold)).monospacedDigit()
-                                    .lineLimit(1).minimumScaleFactor(0.7)
-                            }
-                            .padding(.horizontal, 4).padding(.vertical, 3)
-                            .frame(maxWidth: .infinity, alignment: .leading).frame(height: 30)
-                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Self.heat(level)))
-                            .overlay {
-                                if index == count - 1 {
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Palette.inkText.opacity(0.7), lineWidth: 1)
-                                }
-                            }
-                            .opacity(picked.map { $0 == index ? 1 : 0.55 } ?? (buckets[index].inRange ? 1 : 0.35))
-                            .onHover { if $0 { hovered = index } }
-                        } else {
-                            Color.clear.frame(maxWidth: .infinity).frame(height: 30)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.top, 14)
-        .onHover { if !$0 { hovered = nil } }
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-
-    /// One smooth line of the day totals on the capped scale, softly filled; pointing drops a guide and a tag.
-    private func curve(_ buckets: [Bucket], picked: Int?) -> some View {
-        let sums = buckets.map { $0.values.reduce(0, +) }
-        let top = Self.ceiling(sums)
-        let count = buckets.count
-        let firstShown = buckets.firstIndex { $0.inRange } ?? 0
-        return VStack(spacing: 7) {
-            GeometryReader { geo in
-                let width = geo.size.width, height: CGFloat = 60
-                let slot = width / CGFloat(max(count, 1))
-                let points = (0..<count).map { CGPoint(x: slot * (CGFloat($0) + 0.5), y: height - 2 - (height - 6) * min(sums[$0], top) / top) }
-                let line = Path { path in
-                    guard let start = points.first else { return }
-                    path.move(to: start)
-                    for i in 1..<max(points.count, 1) where i < points.count {
-                        let mid = CGPoint(x: (points[i - 1].x + points[i].x) / 2, y: (points[i - 1].y + points[i].y) / 2)
-                        path.addQuadCurve(to: mid, control: points[i - 1])
-                    }
-                    if let last = points.last { path.addLine(to: last) }
-                }
-                ZStack(alignment: .topLeading) {
-                    Path { path in
-                        path.addPath(line)
-                        path.addLine(to: CGPoint(x: points.last?.x ?? 0, y: height))
-                        path.addLine(to: CGPoint(x: points.first?.x ?? 0, y: height))
-                        path.closeSubpath()
-                    }
-                    .fill(LinearGradient(colors: [Palette.link.opacity(0.45), Palette.link.opacity(0.02)], startPoint: .top, endPoint: .bottom))
-                    line.stroke(Palette.link, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                    // Days past the ceiling: a small hollow ring where the line is held down.
-                    ForEach(0..<count, id: \.self) { index in
-                        if sums[index] > top {
-                            Circle().strokeBorder(Palette.link, lineWidth: 1.2).background(Circle().fill(Palette.ink))
-                                .frame(width: 6, height: 6).position(points[index])
-                        }
-                    }
-                    if firstShown > 0 {
-                        Rectangle().fill(Palette.ink.opacity(0.65)).frame(width: slot * CGFloat(firstShown), height: height)
-                    }
-                    if let picked {
-                        Path { $0.move(to: CGPoint(x: points[picked].x, y: 0)); $0.addLine(to: CGPoint(x: points[picked].x, y: height)) }
-                            .stroke(Palette.inkText.opacity(0.3), lineWidth: 1)
-                        Circle().fill(Palette.inkText).frame(width: 6, height: 6).position(points[picked])
-                        tag("\(buckets[picked].label) \(Fmt.money(sums[picked], 2))",
-                            x: points[picked].x, y: max(8, points[picked].y - 12), width: width)
-                    }
-                }
-                .frame(width: width, height: height)
-                .contentShape(Rectangle())
-                .onContinuousHover { hover($0, width: width, count: count) }
-            }
-            .frame(height: 60)
-            axis(buckets)
-        }
-        .padding(.top, 16)
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-
-    /// One row of cells, a day each, shaded by rank like the calendar but as thin as the axis allows.
-    private func strip(_ buckets: [Bucket], picked: Int?) -> some View {
-        let sums = buckets.map { $0.values.reduce(0, +) }
-        let busy = sums.filter { $0 > 0 }
-        let count = buckets.count
-        return VStack(spacing: 7) {
-            GeometryReader { geo in
-                ZStack(alignment: .topLeading) {
-                    HStack(spacing: count > 45 ? 1.5 : 2.5) {
-                        ForEach(0..<count, id: \.self) { index in
-                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .fill(Self.heat(Self.level(sums[index], busy)))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 26)
-                                .overlay {
-                                    if picked == index {
-                                        RoundedRectangle(cornerRadius: 2.5, style: .continuous).strokeBorder(Palette.inkText, lineWidth: 1)
-                                    }
-                                }
-                                .opacity(picked.map { $0 == index ? 1 : 0.55 } ?? (buckets[index].inRange ? 1 : 0.35))
-                        }
-                    }
-                    .frame(width: geo.size.width, height: 26)
-                    .offset(y: 26)
-                    if let picked {
-                        let slot = geo.size.width / CGFloat(count)
-                        tag("\(buckets[picked].label) \(Fmt.money(sums[picked], 2))", x: slot * (CGFloat(picked) + 0.5), y: 12, width: geo.size.width)
-                    } else {
-                        HStack(spacing: 3) {
-                            Text("少")
-                            ForEach(0..<5, id: \.self) { RoundedRectangle(cornerRadius: 2).fill(Self.heat($0)).frame(width: 9, height: 9) }
-                            Text("多")
-                        }
-                        .font(.system(size: 9.5)).foregroundStyle(Palette.inkMuted)
-                        .frame(width: geo.size.width, alignment: .trailing)
-                        .offset(y: 6)
-                        .allowsHitTesting(false)
-                    }
-                }
-                .frame(width: geo.size.width, height: 60, alignment: .topLeading)
-                .contentShape(Rectangle())
-                .onContinuousHover { hover($0, width: geo.size.width, count: count) }
             }
             .frame(height: 60)
             axis(buckets)

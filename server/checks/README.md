@@ -18,7 +18,7 @@
 | `/opt/swapdeck-checks/ciallo/` | App 里的检测脚本（`ciallo.py`、`fingerprint.py`、`setup_fingerprint.sh`、`codex_ciallo_context.json`），每次启动复制进数据目录 |
 | `/etc/systemd/system/swapdeck-checks.service` | 服务定义 |
 | `/etc/swapdeck-checks/seed/` | 第一次启动时搬进来的 Mac 数据（检测 Key、历史、标记、指纹记录；700/600，仅 root） |
-| `/var/lib/swapdeck-checks/ciallo/` | 脚本和它们写的记录；指纹检测的 Python 环境在其中的 `.venv` |
+| `/var/lib/swapdeck-checks/ciallo/` | 脚本和它们写的记录；指纹检测的 Python 环境在其中的 `.venv`，装好并确认能 `import lmfpd` 后才写 `.venv/.ready`，有它才算就绪 |
 | `/usr/local/bin/uv` | 安装指纹检测环境要用的 uv |
 | `/etc/caddy/Caddyfile` | 加了 `handle_path /swapdeck/checks/*` → `127.0.0.1:8092`（`flush_interval -1`，事件即时转发）；改之前的备份在同目录 `Caddyfile.before-swapdeck-checks-*` |
 

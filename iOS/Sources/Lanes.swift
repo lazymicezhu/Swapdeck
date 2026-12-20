@@ -12,6 +12,8 @@ struct CheckLanes: View {
     var until: Date? = nil
     @State private var hover: LaneHover?
     @State private var scroll = LaneScroll()
+    /// Which five lanes are shown, so the legend and the line a mark is read on stay in sight however many accounts there are.
+    @State private var page = 0
     private var checks = CheckStore.shared
 
     init(accounts: [SiteAccount], opens: Bool = true, until: Date? = nil) { self.accounts = accounts; self.opens = opens; self.until = until }
@@ -22,18 +24,22 @@ struct CheckLanes: View {
             Lane(account: account,
                  checks: checks.records(for: account.name).filter { $0.date != nil && $0.verdict != .failed && $0.verdict != .quota }
                     .sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) },
-                 prints: checks.fingerprints.filter { $0.account == account.name && $0.date != nil && $0.error == nil && $0.prediction != nil })
+                 prints: checks.prints(for: account.name).filter { $0.date != nil && $0.error == nil && $0.prediction != nil })
         }
         let oldest = lanes.compactMap { $0.checks.first?.date }.min()
+        let pages = max(1, (lanes.count + LanePager.size - 1) / LanePager.size), page = min(self.page, pages - 1)
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "检测记录") {
+                if pages > 1 {
+                    LanePager(page: page, pages: pages, count: lanes.count) { self.page = $0; hover = nil }.padding(.trailing, 8)
+                }
                 // Choosing a span, the one in use included, comes back to now (or the last record).
                 SiteChoice(options: LaneSpan.allCases.map { ($0, $0.title) },
                            selection: Binding(get: { scroll.span }, set: { scroll.span = $0; scroll.back = scroll.home }))
             }
             SiteSheet {
                 LaneAxis(scroll: scroll).frame(height: 26)
-                ForEach(lanes) { lane in
+                ForEach(lanes[min(lanes.count, page * LanePager.size)..<min(lanes.count, (page + 1) * LanePager.size)]) { lane in
                     Hairline()
                     // One height whatever part of the time axis is in view.
                     LaneRow(lane: lane, scroll: scroll, hover: $hover, open: opens ? { SiteNav.shared.open(lane.id) } : nil)
@@ -61,6 +67,37 @@ struct CheckLanes: View {
         }
         .onChange(of: oldest, initial: true) { scroll.oldest = oldest }
         .onChange(of: until, initial: true) { scroll.until = until; scroll.back = scroll.home }
+    }
+}
+
+/// ‹ 1–5 / 11 ›: five lanes at a time.
+private struct LanePager: View {
+    static let size = 5
+    let page: Int
+    let pages: Int
+    let count: Int
+    let go: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            step("chevron.left", to: page - 1)
+            Text("\(page * Self.size + 1)–\(min(count, (page + 1) * Self.size)) / \(count)").monospacedDigit()
+                .frame(minWidth: 56)
+            step("chevron.right", to: page + 1)
+        }
+    }
+
+    private func step(_ symbol: String, to target: Int) -> some View {
+        let disabled = target < 0 || target >= pages
+        return Button { go(target) } label: {
+            Image(systemName: symbol).font(.site(10, .semibold))
+                .frame(width: 22, height: 18)
+                .padding(.vertical, 8).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, -8)
+        .foregroundStyle(disabled ? Color.secondary.opacity(0.4) : Color.primary.opacity(0.7))
+        .disabled(disabled)
     }
 }
 

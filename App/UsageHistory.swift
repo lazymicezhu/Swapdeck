@@ -55,49 +55,76 @@ final class UsageHistory {
         var error: String?
     }
 
-    /// Each account's readings of the last 5 weeks, oldest first, for its page.
+    /// Each account's readings of the last 5 weeks, oldest first, for its page. Empty until the file is read.
     private(set) var byAccount: [Int: [Record]] = [:]
     @ObservationIgnored private var last: [Int: Record] = [:]
+    /// The file has been read (in the background, at launch). Until then new readings wait in `waiting`, so a
+    /// repeat isn't written again for want of the account's last reading.
+    @ObservationIgnored private var loaded = false
+    @ObservationIgnored private var waiting: [() -> Void] = []
     /// The server's recorder read the accounts in the last 3 minutes: the readings are its to write, not this Mac's.
     @ObservationIgnored var remoteFresh = false
     private static let cursorKey = "usageHistory.remoteCursor"
-    private static let kept: TimeInterval = 35 * 86400
+    nonisolated private static let kept: TimeInterval = 35 * 86400
     /// Only this much of the end of the file is read at launch: more than 5 weeks of readings.
-    private static let tail = 16 << 20
+    nonisolated private static let tail = 16 << 20
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]; return e
     }()
 
-    private init() { load() }
+    private init() {
+        let url = self.url
+        Task { [weak self] in
+            let file = await Task.detached(priority: .userInitiated) { Self.read(url) }.value
+            self?.apply(file)
+        }
+    }
 
     private var url: URL { Disk.url(Self.fileName) }
 
     func records(for id: Int) -> [Record] { byAccount[id] ?? [] }
 
+    private struct Loaded: Sendable {
+        var last: [Int: Record] = [:]
+        var byAccount: [Int: [Record]] = [:]
+    }
+
     /// The readings of the last 5 weeks already in the file, and each account's last one, so a restart does not
-    /// write them all again.
-    private func load() {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+    /// write them all again. Up to 16 MB, so off the main thread.
+    nonisolated private static func read(_ url: URL) -> Loaded {
+        var loaded = Loaded()
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return loaded }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
-        let from = size > UInt64(Self.tail) ? size - UInt64(Self.tail) : 0
+        let from = size > UInt64(tail) ? size - UInt64(tail) : 0
         try? handle.seek(toOffset: from)
-        guard let data = try? handle.readToEnd() else { return }
+        guard let data = try? handle.readToEnd() else { return loaded }
         var lines = data.split(separator: UInt8(ascii: "\n"))
         if from > 0, !lines.isEmpty { lines.removeFirst() }
-        let since = Date().addingTimeInterval(-Self.kept)
-        var all: [Int: [Record]] = [:]
+        let since = Date().addingTimeInterval(-kept)
         for line in lines {
             guard let record = try? JSONDecoder.iso.decode(Record.self, from: Data(line)) else { continue }
-            last[record.id] = record
-            if record.time > since { all[record.id, default: []].append(record) }
+            loaded.last[record.id] = record
+            if record.time > since { loaded.byAccount[record.id, default: []].append(record) }
         }
-        byAccount = all
+        return loaded
+    }
+
+    /// Publishes what was read (the pages redraw with it), then does what waited for it.
+    private func apply(_ file: Loaded) {
+        guard !loaded else { return }
+        loaded = true
+        last = file.last
+        byAccount = file.byAccount
+        let queued = waiting
+        waiting = []
+        queued.forEach { $0() }
     }
 
     /// Writes the accounts whose windows were read and changed since their last reading — unless the server's
     /// recorder is writing them.
     func record(_ accounts: [ServerAccount]) {
+        guard loaded else { waiting.append { [weak self] in self?.record(accounts) }; return }
         guard !remoteFresh else { return }
         let now = Date()
         var lines = Data()
@@ -118,15 +145,31 @@ final class UsageHistory {
     /// Where the recorder's readings were last read up to. The first time, the end of this Mac's own: the
     /// recorder started out from a copy of this file, so only what came after it is new.
     var remoteCursor: Date {
-        UserDefaults.standard.object(forKey: Self.cursorKey) as? Date
-            ?? last.values.map(\.time).max() ?? Date().addingTimeInterval(-Self.kept)
+        if let cursor = UserDefaults.standard.object(forKey: Self.cursorKey) as? Date { return cursor }
+        // Only before the first reply: the cursor comes from the file, so read it now if that hasn't finished.
+        if !loaded { apply(Self.read(url)) }
+        return last.values.map(\.time).max() ?? Date().addingTimeInterval(-Self.kept)
     }
 
     /// The recorder's readings into the file and the pages, the cursor moved on to the newest.
     func merge(_ reply: RemoteReply) {
         remoteFresh = reply.polledAt.map { Date().timeIntervalSince($0) < 180 } ?? false
-        guard let newest = reply.records.map(\.time).max() else { return }
+        guard loaded else {
+            waiting.append { [weak self] in
+                // A second reply may have waited too, asked for with the same cursor: only what the first didn't bring.
+                var reply = reply
+                if let cursor = UserDefaults.standard.object(forKey: Self.cursorKey) as? Date { reply.records.removeAll { $0.time <= cursor } }
+                self?.merge(reply)
+            }
+            return
+        }
         let since = Date().addingTimeInterval(-Self.kept)
+        // Readings that have aged past 5 weeks since launch go, for every account (each list is oldest first).
+        for (id, records) in byAccount where (records.first?.time ?? .distantFuture) <= since {
+            let kept = records.filter { $0.time > since }
+            byAccount[id] = kept.isEmpty ? nil : kept
+        }
+        guard let newest = reply.records.map(\.time).max() else { return }
         var lines = Data()
         var added: [Int: [Record]] = [:]
         for record in reply.records.sorted(by: { $0.time < $1.time }) {
@@ -143,14 +186,24 @@ final class UsageHistory {
         UserDefaults.standard.set(newest, forKey: Self.cursorKey)
     }
 
+    /// Adds the lines at the end, after a newline if the file doesn't end with one (a write cut off by a crash),
+    /// so the first new reading isn't glued to a half line and lost.
     private func append(_ lines: Data) {
         guard !lines.isEmpty else { return }
-        if let handle = try? FileHandle(forWritingTo: url) {
+        do {
+            guard FileManager.default.fileExists(atPath: url.path) else { try lines.write(to: url); return }
+            let handle = try FileHandle(forUpdating: url)
             defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: lines)
-        } else {
-            try? lines.write(to: url)
+            let end = try handle.seekToEnd()
+            var out = lines
+            if end > 0 {
+                try handle.seek(toOffset: end - 1)
+                if try handle.read(upToCount: 1) != Data([UInt8(ascii: "\n")]) { out.insert(UInt8(ascii: "\n"), at: 0) }
+                try handle.seekToEnd()
+            }
+            try handle.write(contentsOf: out)
+        } catch {
+            NSLog("Swapdeck: could not append to %@: %@", url.path, String(describing: error))
         }
     }
 

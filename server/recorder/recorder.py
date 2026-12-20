@@ -227,10 +227,21 @@ class History:
 
     def _load(self):
         if not os.path.exists(self.path) and os.path.exists(SEED_FILE):
-            shutil.copyfile(SEED_FILE, self.path)
+            temp = self.path + ".tmp"
+            shutil.copyfile(SEED_FILE, temp)
+            os.replace(temp, self.path)
             log("用", SEED_FILE, "作为历史起点")
         if not os.path.exists(self.path):
             return
+        with open(self.path, "rb+") as f:
+            # 上次追加写到一半被杀，末尾会留半行：补个换行，之后写的不会粘到它后面（半行本身读的时候跳过）
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                    log("历史文件末尾有半行（上次写入被打断），已补换行")
         since = datetime.now(timezone.utc) - KEPT
         self.floor = since.timestamp()
         recent = []
@@ -451,9 +462,9 @@ def make_handler(history, state, auth):
                 after = parse_date((query.get("since") or [""])[0]) or datetime.now(timezone.utc) - SERVED
                 lines = history.since(after)
                 if lines is not None:
-                    return self.reply_history(state.snapshot(), lambda: lines)
-                upto = history.extent()       # 要的比内存里的早：从文件里读
-                return self.reply_history(state.snapshot(), lambda: history.stored(after, upto))
+                    return self.reply_history(state.snapshot(), lines, sum(map(len, lines)) + max(0, len(lines) - 1))
+                upto = history.extent()       # 要的比内存里的早：从文件里读，只读一遍
+                return self.reply_history(state.snapshot(), history.stored(after, upto))
             if url.path == "/traffic":
                 if not auth.admin(self.headers.get("Authorization")):
                     return self.reply(401, {"error": "需要 sub2api 管理员登录"})
@@ -468,18 +479,18 @@ def make_handler(history, state, auth):
                 return self.reply(200, {key: saved.get(key) for key in ("since", "savedAt", "proxies", "total", "daily")})
             self.reply(404, {"error": "没有这个接口"})
 
-        def reply_history(self, snap, rows):
-            """状态加上 "records": [...]。rows() 每次给出同样的那些行（已经编好的 JSON）：先数一遍算出长度，
-            再一批一批直接写出去，不拼成一整块。"""
+        def reply_history(self, snap, rows, size=None):
+            """状态加上 "records": [...]。rows 是一行行编好的 JSON，一批一批直接写出去，不拼成一整块。
+            size 是 records 里面的字节数；不知道时（从文件里边读边给）不带 Content-Length，写完关连接。"""
             head = json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode()[:-1] + b',"records":['
             tail = b"]}"
-            count = size = 0
-            for line in rows():
-                count += 1
-                size += len(line)
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(head) + size + max(0, count - 1) + len(tail)))
+            if size is None:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            else:
+                self.send_header("Content-Length", str(len(head) + size + len(tail)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(head)
@@ -492,7 +503,7 @@ def make_handler(history, state, auth):
                     written = True
                     batch.clear()
 
-            for line in rows():
+            for line in rows:
                 batch.append(line)
                 if len(batch) == 2000:
                     flush()

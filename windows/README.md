@@ -12,7 +12,7 @@ Claude Code 的用户配置位于 `%USERPROFILE%\.claude\settings.json`。对于
 
 Codex 使用 CODEX_HOME 或用户目录下的 .codex。遇到自定义 model_provider 时，切换会自动将其改为 openai，并保留原供应商配置段。切换会更新 auth.json 和 config.toml 的顶层 openai_base_url。Codex 对话使用 WSS 直连；仅回环测试允许 WS。握手失败时对话报错。部分需要对同一个地址发起 HTTP 的辅助功能（例如远程压缩）可能无法使用。关闭窗口会保持运行，再次启动可重新打开。完全退出请使用设置中「更多设置」下的「退出切号」。
 
-Swapdeck 的本地数据位于 `%LOCALAPPDATA%\Swapdeck\UserData`。profiles.bin 和配置备份由当前 Windows 用户的 DPAPI 加密。客户端实际使用的配置文件按客户端规定的格式写入。
+Swapdeck 的本地数据位于 `%LOCALAPPDATA%\Swapdeck\UserData`。profiles.bin 和配置备份由当前 Windows 用户的 DPAPI 加密。profiles.bin、spend.json 等解不开或损坏时，会改名为「原名.corrupt-时间」留在原目录，切号从空白状态启动并弹窗说明。客户端实际使用的配置文件按客户端规定的格式写入。
 
 开启切换后重启时，切号会先尝试正常关闭桌面客户端。主窗口收到关闭请求后 4 秒仍未退出时，切号会再检查一次对话状态，然后强制结束本次识别到的同会话、同安装路径的桌面进程，写入配置并重新打开。强制退出可能丢失客户端中未保存的草稿。
 
@@ -26,7 +26,7 @@ dotnet run --project Tests -c Release
 dotnet run --project Swapdeck
 ```
 
-Storage.cs 管理账户文件及切换事务。Clients.cs 处理配置格式。Activity.cs 处理忙碌判断和客户端重启。Network.cs 管理 Akko 网络限制、额度查询及本机转发。History.cs 和 Spend.cs 计算本机用量和余额变化。Updates.cs 验证签名并调用 Velopack。WPF 界面由 MainWindow.xaml、窗口代码、UsageView.cs 和 Dialogs.cs 组成。
+Storage.cs 管理账户文件及切换事务。Clients.cs 处理配置格式。Activity.cs 处理忙碌判断，DesktopRestart.cs 负责关闭和重新打开桌面客户端。Network.cs 管理 Akko 网络限制和额度查询。History.cs 和 Spend.cs 计算本机用量和余额变化，History.cs 只重读长度或修改时间变了的 JSONL。Updates.cs 验证签名并调用 Velopack。WPF 界面由 MainWindow.xaml、窗口代码、UsageView.cs 和 Dialogs.cs 组成。
 
 ## 发布 Windows 更新
 

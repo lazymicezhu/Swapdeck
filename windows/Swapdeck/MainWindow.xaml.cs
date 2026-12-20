@@ -28,7 +28,10 @@ public partial class MainWindow : Window
             await Guard(async () =>
             {
                 if (clients.RememberLogin()) Save();
-                Render(); _ = Update(false); await Refresh();
+                Render();
+                string[] damaged; lock (Files.Damaged) { damaged = [.. Files.Damaged]; Files.Damaged.Clear(); }
+                if (damaged.Length > 0) MessageBox.Show(this, string.Join("\n\n", damaged), "切号");
+                _ = Update(false); await Refresh();
             });
         };
         Timer(5, Refresh); Timer(360, () => Update(false)); Timer(0.15, () => { if (!switching && (clients.RememberLogin() || waitingForLogin && clients.SavedLogin()!=null)) { waitingForLogin=false; Save(); Render(); } return Task.CompletedTask; });

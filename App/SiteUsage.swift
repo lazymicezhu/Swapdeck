@@ -6,7 +6,8 @@ import Charts
 struct UsageOverview: View {
     /// This account's readings, oldest first.
     let records: [UsageHistory.Record]
-    var now = Date()
+    /// To the minute: a fresh `Date()` each time would make every redraw of the page a new view here.
+    var now = UsageCycle.thisMinute
 
     var body: some View {
         let weeks = UsageCycle.cycles(records, \.sevenDay, now: now)
@@ -44,7 +45,8 @@ struct UsageOverview: View {
 /// Only the newest is open at first.
 struct UsageDetails: View {
     let records: [UsageHistory.Record]
-    var now = Date()
+    /// To the minute: a fresh `Date()` each time would make every redraw of the page a new view here.
+    var now = UsageCycle.thisMinute
 
     var body: some View {
         let weeks = UsageCycle.cycles(records, \.sevenDay, now: now)
@@ -73,6 +75,9 @@ struct UsageCycle: Identifiable {
     var pct: Double { readings.last?.pct ?? 0 }
     var cost: Double { readings.last?.cost ?? 0 }
     func current(_ now: Date) -> Bool { end > now }
+
+    /// Now, cut to the start of the minute.
+    static var thisMinute: Date { Date(timeIntervalSince1970: (Date().timeIntervalSince1970 / 60).rounded(.down) * 60) }
     /// A 5-hour window that started inside this 7-day one.
     func holds(_ other: UsageCycle) -> Bool { other.start >= start.addingTimeInterval(-60) && other.start < end }
 

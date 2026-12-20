@@ -7,8 +7,6 @@ enum API {
     static let site = URL(string: "https://api.lazymicezhu.com")!
     /// The site wants an email; a plain user name gets this suffix, as in the Mac app.
     static let nameSuffix = "@lm.local"
-    /// Groups and keys opened for checks carry this prefix.
-    static let checkPrefix = "ciallo-"
 
     struct Failure: Error { var status: Int?; var message: String }
     struct Tokens { var access: String; var refresh: String? }

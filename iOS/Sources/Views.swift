@@ -70,15 +70,25 @@ final class RefreshClock {
     }
 
     /// Reads now. The minute is counted from the start of the beat, so beats stay a minute apart however long the
-    /// reads take. `checks` reads the check records again in full too, as a refresh by hand does.
+    /// reads take. `checks` reads the check records again in full too, as a refresh by hand does. Asked while a beat
+    /// is under way, one more follows when it ends (with the records too if any of the asks wanted them).
     func beat(checks: Bool = false) async {
-        guard !busy else { return }
+        guard !busy else { pending = (pending ?? false) || checks; return }
         busy = true
         defer { busy = false }
-        if runs > 0 { next = Date().addingTimeInterval(Self.interval) }
-        await AdminStore.shared.refresh()
-        if checks, AdminStore.shared.signedIn { await CheckStore.shared.load() }
+        var checks = checks
+        while true {
+            if runs > 0 { next = Date().addingTimeInterval(Self.interval) }
+            await AdminStore.shared.refresh()
+            if checks, AdminStore.shared.signedIn { await CheckStore.shared.load() }
+            guard let again = pending else { break }
+            pending = nil
+            checks = again
+        }
     }
+
+    /// A beat asked for while one ran, and whether it wants the check records too.
+    @ObservationIgnored private var pending: Bool?
 }
 
 /// The Mac app's refresh ring, after a page's title: what is left of the minute until the next refresh, emptying

@@ -67,7 +67,6 @@ struct CodexQuota: Codable, Hashable {
     var week: CodexWindow?
     var credits: Double?
     var unlimitedCredits = false
-    var limitReached = false
     var at: Date
 }
 
@@ -165,21 +164,13 @@ enum CodexFiles {
             let escaped = value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
             lines.insert("\(key) = \"\(escaped)\"", at: 0)
         }
-        if lines.isEmpty && value == nil && !fm.fileExists(atPath: config.path) { return }
         let mode = ((try? fm.attributesOfItem(atPath: config.path))?[.posixPermissions] as? Int) ?? 0o644
         try? fm.createDirectory(at: home, withIntermediateDirectories: true)
         try atomicWrite(Data(lines.joined(separator: "\n").utf8), to: config, mode: mode & 0o777)
     }
 
     private static func atomicWrite(_ data: Data, to url: URL, mode: Int) throws {
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".yuliang-\(UUID().uuidString).tmp")
-        guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: mode]) else {
-            throw Failure.writeFailed
-        }
-        guard rename(temporary.path, url.path) == 0 else {
-            try? FileManager.default.removeItem(at: temporary)
-            throw Failure.writeFailed
-        }
+        guard Disk.replace(url, with: data, mode: mode) else { throw Failure.writeFailed }
     }
 }
 
@@ -318,10 +309,10 @@ enum CodexAPI {
         }
         let limits = object["rate_limit"] as? [String: Any]
         func window(_ key: String) -> CodexWindow? {
-            guard let w = limits?[key] as? [String: Any], let used = number(w["used_percent"]) else { return nil }
-            let seconds = number(w["limit_window_seconds"]) ?? 0
-            let reset = number(w["reset_at"]).map(Date.init(timeIntervalSince1970:))
-                ?? Date().addingTimeInterval(number(w["reset_after_seconds"]) ?? 0)
+            guard let w = limits?[key] as? [String: Any], let used = JSON.number(w["used_percent"]) else { return nil }
+            let seconds = JSON.number(w["limit_window_seconds"]) ?? 0
+            let reset = JSON.number(w["reset_at"]).map(Date.init(timeIntervalSince1970:))
+                ?? Date().addingTimeInterval(JSON.number(w["reset_after_seconds"]) ?? 0)
             return CodexWindow(usedPercent: used, seconds: seconds, resetAt: reset)
         }
         // The two windows are usually 5 h and 7 d; sort by length rather than trusting primary/secondary.
@@ -331,9 +322,8 @@ enum CodexAPI {
             plan: object["plan_type"] as? String,
             fiveHour: windows.first { $0.seconds <= 6 * 3600 } ?? (windows.count == 2 ? windows[0] : nil),
             week: windows.first { $0.seconds > 6 * 3600 },
-            credits: number(credits?["balance"]),
+            credits: JSON.number(credits?["balance"]),
             unlimitedCredits: credits?["unlimited"] as? Bool ?? false,
-            limitReached: limits?["limit_reached"] as? Bool ?? false,
             at: Date()))
     }
 
@@ -364,13 +354,6 @@ enum CodexAPI {
         raw["last_refresh"] = ISO8601DateFormatter().string(from: Date())
         return .success(raw)
     }
-
-    private static func number(_ value: Any?) -> Double? {
-        if let d = value as? Double { return d }
-        if let i = value as? Int { return Double(i) }
-        if let s = value as? String { return Double(s) }
-        return nil
-    }
 }
 
 /// Codex accounts and relays, what the desktop app uses now, and each one's quota.
@@ -379,13 +362,15 @@ final class CodexStore {
     static let shared = CodexStore()
 
     private(set) var profiles: [CodexProfile] = []
+    /// Deleted profiles, kept only so 用量 still shows their spend under their name and rate.
+    private(set) var retired: [CodexProfile] = []
     /// The profile ~/.codex points at now; nil when it matches none (logged out, or set up outside 切号).
     private(set) var activeID: UUID?
     private(set) var quotas: [UUID: CodexQuota] = [:]
     private(set) var balances: [UUID: (credit: Double, at: Date)] = [:]
     private(set) var errors: [UUID: String] = [:]
     private(set) var refreshing = false
-    /// Fetching a relay's model list before switching to it.
+    /// A switch or sign-out is under way (checking whether Codex is busy, fetching a relay's model list).
     private(set) var switching = false
     private(set) var refreshedAt: Date?
     /// The last action's result for the toast; clears itself after a few seconds so switching tabs doesn't show it again.
@@ -393,8 +378,6 @@ final class CodexStore {
     @ObservationIgnored private var messageExpiry: Task<Void, Never>?
     /// Waiting for the user to sign in to another account in Codex.
     private(set) var pendingLogin: Bool { didSet { defaults.set(pendingLogin, forKey: "codex.pendingLogin") } }
-    /// Always: a switch restarts Codex so it takes effect.
-    let restartCodex = true
 
     private let defaults = UserDefaults.standard
     private static let file = "codex-profiles.json"
@@ -404,11 +387,13 @@ final class CodexStore {
     /// The shared clock does the timed reads; this is only brought forward when a new login wants one now.
     private var nextRefresh = Date.distantFuture
 
-    private struct Saved: Codable { var profiles: [CodexProfile] }
+    private struct Saved: Codable { var profiles: [CodexProfile]; var retired: [CodexProfile]? }
 
     private init() {
         pendingLogin = defaults.bool(forKey: "codex.pendingLogin")
-        profiles = Disk.read(Saved.self, Self.file)?.profiles ?? []
+        let saved = Disk.read(Saved.self, Self.file)
+        profiles = saved?.profiles ?? []
+        retired = saved?.retired ?? []
         quotas = Disk.read([UUID: CodexQuota].self, Self.quotaFile) ?? [:]
     }
 
@@ -424,7 +409,7 @@ final class CodexStore {
 
     /// Brings the forwarder up when Codex is already pointed at a relay (after 切号 restarts, or a relay set up
     /// by an older build that pointed Codex straight at the relay and so hit the WebSocket retries).
-    private func resumeProxy() {
+    private func resumeProxy() async {
         let base = CodexFiles.baseURLOverride()
         let relay: CodexProfile?
         if CodexFiles.isProxy(base) {
@@ -447,7 +432,7 @@ final class CodexStore {
             return
         }
         let wanted = base.flatMap(URL.init(string:))?.port.map(UInt16.init)
-        guard CodexRelayProxy.shared.start(upstream: root, wanted: CodexFiles.isProxy(base) ? wanted : nil) != nil,
+        guard await CodexRelayProxy.shared.start(upstream: root, wanted: CodexFiles.isProxy(base) ? wanted : nil) != nil,
               let proxyURL = CodexRelayProxy.shared.codexBaseURL else {
             message = "本机转发没能启动，Codex 中转可能每次提问都要重连。请重新打开切号再试。"; return
         }
@@ -463,9 +448,9 @@ final class CodexStore {
     }
 
     func activate() {
-        if loop == nil { resumeProxy() }
         guard loop == nil else { return }
         loop = Task { [weak self] in
+            await self?.resumeProxy()
             while !Task.isCancelled {
                 guard let self else { return }
                 self.watchAuth()
@@ -477,7 +462,7 @@ final class CodexStore {
 
     func deactivate() { loop?.cancel(); loop = nil }
 
-    private func save() { Disk.write(Saved(profiles: profiles), Self.file) }
+    private func save() { Disk.write(Saved(profiles: profiles, retired: retired.isEmpty ? nil : retired), Self.file) }
 
     // MARK: Following ~/.codex
 
@@ -493,26 +478,24 @@ final class CodexStore {
     func detectActive() {
         guard let data = CodexFiles.authData() else { activeID = nil; return }
         if let login = CodexLogin(data: data) {
-            do {
-                if let index = profiles.firstIndex(where: { $0.kind == .official && $0.accountID == login.accountID }) {
-                    storeLogin(data, for: profiles[index])
-                    profiles[index].email = login.email ?? profiles[index].email
-                    profiles[index].plan = login.plan ?? profiles[index].plan
-                    activeID = profiles[index].id
-                } else {
-                    var profile = CodexProfile(kind: .official)
-                    profile.accountID = login.accountID
-                    profile.email = login.email
-                    profile.plan = login.plan
-                    storeLogin(data, for: profile)
-                    profiles.insert(profile, at: officials.count)
-                    activeID = profile.id
-                    if pendingLogin { message = "已记住 \(profile.displayName)。" }
-                    nextRefresh = .distantPast
-                }
-                if pendingLogin { pendingLogin = false }
-                save()
+            if let index = profiles.firstIndex(where: { $0.kind == .official && $0.accountID == login.accountID }) {
+                storeLogin(data, for: profiles[index])
+                profiles[index].email = login.email ?? profiles[index].email
+                profiles[index].plan = login.plan ?? profiles[index].plan
+                activeID = profiles[index].id
+            } else {
+                var profile = CodexProfile(kind: .official)
+                profile.accountID = login.accountID
+                profile.email = login.email
+                profile.plan = login.plan
+                storeLogin(data, for: profile)
+                profiles.insert(profile, at: officials.count)
+                activeID = profile.id
+                if pendingLogin { message = "已记住 \(profile.displayName)。" }
+                nextRefresh = .distantPast
             }
+            if pendingLogin { pendingLogin = false }
+            save()
             return
         }
         // API-key login: match the relay by its base URL.
@@ -527,17 +510,26 @@ final class CodexStore {
 
     private func storeLogin(_ data: Data, for profile: CodexProfile) {
         guard Secrets.get(profile.secretAccount).map({ Data($0.utf8) }) != data else { return }
-        try? Secrets.set(String(decoding: data, as: UTF8.self), for: profile.secretAccount)
+        do { try Secrets.set(String(decoding: data, as: UTF8.self), for: profile.secretAccount) } catch {
+            message = "没能保存 \(profile.displayName) 的最新登录信息，检查一下本机文件权限。"
+        }
     }
 
     // MARK: Switching
 
     /// Points Codex at the profile and restarts the desktop app. Refuses while a turn is running.
     func switchTo(_ id: UUID) {
-        guard let target = profiles.first(where: { $0.id == id }) else { return }
-        guard id != activeID, !switching else { return }
-        let running = AppActivity.isRunning(AppActivity.codexBundle)
-        if running && AppActivity.codexBusy() { BusyAlert.show("Codex"); return }
+        guard let target = profiles.first(where: { $0.id == id }), id != activeID, !switching else { return }
+        switching = true
+        Task {
+            await perform(target)
+            switching = false
+        }
+    }
+
+    private func perform(_ target: CodexProfile) async {
+        var running = AppActivity.isRunning(AppActivity.codexBundle)
+        if running, await AppActivity.codexBusy() { BusyAlert.show("Codex"); return }
         if let provider = CodexFiles.modelProvider(), provider != "openai" {
             message = "config.toml 里设了 model_provider = \"\(provider)\"，切换不会生效，也会让会话列表按供应商分开。请删掉这一行后再切换。"
             return
@@ -558,33 +550,34 @@ final class CodexStore {
                 message = "\(target.displayName) 还没有 API Key 或地址无效。"; return
             }
             // Codex never asks a relay for its models in API-key mode, so fetch them first (see RelayCatalog).
-            switching = true
             message = "正在读取 \(target.displayName) 的模型列表…"
-            Task {
-                let catalog = await RelayCatalog.fetch(root: root, key: key)
-                switching = false
+            let catalog = await RelayCatalog.fetch(root: root, key: key)
+            // The fetch can take seconds: Codex may have started a turn (or been opened) meanwhile.
+            running = AppActivity.isRunning(AppActivity.codexBundle)
+            if running, await AppActivity.codexBusy() { message = nil; BusyAlert.show("Codex"); return }
+            guard profiles.contains(where: { $0.id == target.id }) else { message = nil; return }
+            let auth: [String: Any] = ["auth_mode": "apikey", "OPENAI_API_KEY": key]
+            if target.connectsDirectly {
+                guard let direct = target.codexBaseURL else { message = "\(target.displayName) 的地址无效。"; return }
                 apply(target, running: running) {
-                    if target.connectsDirectly {
-                        guard let direct = target.codexBaseURL else { throw SwitchFailure.message("\(target.displayName) 的地址无效。") }
-                        let auth: [String: Any] = ["auth_mode": "apikey", "OPENAI_API_KEY": key]
-                        try CodexFiles.writeAuth(try JSONSerialization.data(withJSONObject: auth, options: [.prettyPrinted]))
-                        try CodexFiles.setBaseURL(direct)
-                        if let catalog { try CodexFiles.writeRelayCatalog(catalog) }
-                        try CodexFiles.setRelayCatalog(catalog != nil)
-                        CodexRelayProxy.shared.setUpstream(nil)
-                        return
-                    }
-                    // Codex talks to the loopback forwarder, which turns away its WebSocket attempt (see CodexRelayProxy).
-                    guard CodexRelayProxy.shared.start(upstream: root) != nil, let base = CodexRelayProxy.shared.codexBaseURL else {
-                        throw SwitchFailure.message("本机转发没能启动（端口 47811–47830 都被占用），Codex 仍用原来的账号。")
-                    }
-                    proxyRelayID = target.id
-                    let auth: [String: Any] = ["auth_mode": "apikey", "OPENAI_API_KEY": key]
                     try CodexFiles.writeAuth(try JSONSerialization.data(withJSONObject: auth, options: [.prettyPrinted]))
-                    try CodexFiles.setBaseURL(base)
+                    try CodexFiles.setBaseURL(direct)
                     if let catalog { try CodexFiles.writeRelayCatalog(catalog) }
                     try CodexFiles.setRelayCatalog(catalog != nil)
+                    CodexRelayProxy.shared.setUpstream(nil)
                 }
+                return
+            }
+            // Codex talks to the loopback forwarder, which turns away its WebSocket attempt (see CodexRelayProxy).
+            guard await CodexRelayProxy.shared.start(upstream: root) != nil, let base = CodexRelayProxy.shared.codexBaseURL else {
+                message = "本机转发没能启动（端口 47811–47830 都被占用），Codex 仍用原来的账号。"; return
+            }
+            apply(target, running: running) {
+                proxyRelayID = target.id
+                try CodexFiles.writeAuth(try JSONSerialization.data(withJSONObject: auth, options: [.prettyPrinted]))
+                try CodexFiles.setBaseURL(base)
+                if let catalog { try CodexFiles.writeRelayCatalog(catalog) }
+                try CodexFiles.setRelayCatalog(catalog != nil)
             }
         }
     }
@@ -609,22 +602,30 @@ final class CodexStore {
         activeID = id
         pendingLogin = false
         let name = target.displayName
-        message = "已切到 \(name)。"
-        if running && restartCodex {
+        if running {
             message = "已切到 \(name)，正在重启 Codex…"
             AppRestarter.restart(bundle: AppActivity.codexBundle, appName: "Codex") { [weak self] result in
                 self?.message = "已切到 \(name)。\(result)"
             }
-        } else if running {
-            message = "已切到 \(name)。重启 Codex 后生效。"
+        } else {
+            message = "已切到 \(name)。"
         }
         Task { await refresh(target) }
     }
 
     /// Signs Codex out (the current login stays saved) and opens it, so the user can sign in to another account.
     func beginLogin() {
+        guard !switching else { return }
+        switching = true
+        Task {
+            await signOutForLogin()
+            switching = false
+        }
+    }
+
+    private func signOutForLogin() async {
         let running = AppActivity.isRunning(AppActivity.codexBundle)
-        if running && AppActivity.codexBusy() { BusyAlert.show("Codex"); return }
+        if running, await AppActivity.codexBusy() { BusyAlert.show("Codex"); return }
         detectActive()
         CodexFiles.backupOnce()
         CodexFiles.removeAuth()
@@ -682,9 +683,15 @@ final class CodexStore {
 
     func delete(_ id: UUID) {
         guard let profile = profiles.first(where: { $0.id == id }), id != activeID else { return }
-        try? Secrets.set([profile.secretAccount: nil, profile.accessAccount: nil,
-                          profile.sub2apiAccount: nil, profile.sub2apiRefreshAccount: nil])
+        do {
+            try Secrets.set([profile.secretAccount: nil, profile.accessAccount: nil,
+                             profile.sub2apiAccount: nil, profile.sub2apiRefreshAccount: nil])
+        } catch {
+            message = "没能删除 \(profile.displayName) 保存的登录信息，检查一下本机文件权限。"; return
+        }
         profiles.removeAll { $0.id == id }
+        retired.removeAll { $0.id == id }
+        retired.append(profile)
         quotas[id] = nil; balances[id] = nil; errors[id] = nil
         save()
         Disk.write(quotas, Self.quotaFile)
@@ -722,7 +729,11 @@ final class CodexStore {
         guard case .failure(let failure) = result, failure.status == 401 else { return result }
         guard let refresh = Secrets.get(profile.sub2apiRefreshAccount),
               case .success(let renewed) = await Sub2API.refresh(refresh) else { return .failure(expired) }
-        try? Secrets.set([profile.sub2apiAccount: renewed.access, profile.sub2apiRefreshAccount: renewed.refresh ?? refresh])
+        do {
+            try Secrets.set([profile.sub2apiAccount: renewed.access, profile.sub2apiRefreshAccount: renewed.refresh ?? refresh])
+        } catch {
+            message = "没能保存 \(profile.displayName) 续期后的登录信息，检查一下本机文件权限。"
+        }
         return await Sub2API.records(renewed.access, keyID: profile.sub2apiKeyID)
     }
 
@@ -732,7 +743,9 @@ final class CodexStore {
         guard !refreshing else { return }
         refreshing = true
         nextRefresh = .distantFuture
-        for profile in profiles { await refresh(profile) }
+        await withTaskGroup(of: Void.self) { group in
+            for profile in profiles { group.addTask { await self.refresh(profile) } }
+        }
         await UsageStore.shared.refreshAccounts()
         refreshing = false
         refreshedAt = Date()
@@ -777,9 +790,16 @@ final class CodexStore {
         switch await CodexAPI.refresh(login) {
         case .success(let raw):
             guard let renewed = CodexLogin(object: raw), let data = renewed.data else { return nil }
-            // Switched to it meanwhile: Codex owns it now.
-            guard profile.id != activeID else { return renewed }
-            try? Secrets.set(String(decoding: data, as: UTF8.self), for: profile.secretAccount)
+            // Renewing retired the old refresh token. If Codex was switched to this account meanwhile, its
+            // ~/.codex/auth.json still holds that old token, so the new one goes there too.
+            if profile.id == activeID, CodexFiles.authData().flatMap(CodexLogin.init(data:))?.accountID == renewed.accountID {
+                do { try CodexFiles.writeAuth(data) } catch {
+                    message = "\(profile.displayName) 的登录已续期，但没能写入 ~/.codex/auth.json，请在 Codex 里重新登录这个账号。"
+                }
+            }
+            do { try Secrets.set(String(decoding: data, as: UTF8.self), for: profile.secretAccount) } catch {
+                message = "没能保存 \(profile.displayName) 续期后的登录信息，检查一下本机文件权限。"
+            }
             return renewed
         case .failure(let failure):
             errors[profile.id] = failure.message

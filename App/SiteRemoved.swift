@@ -25,7 +25,7 @@ final class RemovedAccounts {
     static var names: Set<String> {
         guard known else { return [] }
         let checks = CheckStore.shared
-        let here = Set(checks.keys.map(\.name)).union(checks.history.map(\.account)).union(checks.fingerprints.map(\.account))
+        let here = Set(checks.keys.map(\.name)).union(checks.recordedNames)
         return here.subtracting(AdminStore.shared.accounts.map(\.name))
     }
 

@@ -45,14 +45,6 @@ struct ProxyTraffic: Decodable, Equatable {
         }
     }
 
-    /// When counting began, as 12-14 12:44.
-    var sinceText: String? {
-        guard let since, let date = ISO8601DateFormatter().date(from: since) else { return nil }
-        let f = DateFormatter()
-        f.timeZone = Self.calendar.timeZone; f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: date)
-    }
-
     /// 412 MB, 1.86 GB: binary units, as the server's own `proxy-traffic` prints them.
     static func text(_ bytes: Int64) -> String {
         let n = Double(bytes)
@@ -68,18 +60,15 @@ struct ProxyTraffic: Decodable, Equatable {
 }
 
 /// 概览's 代理流量: one row per proxy, what went up to it and came back down over the chosen span, with a hairline
-/// against the busiest one. Only while the server has counters.
+/// against the busiest one. Shown by 概览 only while the server has counters for some proxy.
 struct ProxyTrafficPanel: View {
+    let traffic: ProxyTraffic
     @AppStorage("site.traffic.span") private var spanRaw = ProxyTraffic.Span.week.rawValue
     private var admin = AdminStore.shared
 
-    var body: some View {
-        if let traffic = admin.traffic, !traffic.proxies.isEmpty {
-            panel(traffic)
-        }
-    }
+    init(traffic: ProxyTraffic) { self.traffic = traffic }
 
-    private func panel(_ traffic: ProxyTraffic) -> some View {
+    var body: some View {
         let span = ProxyTraffic.Span(rawValue: spanRaw) ?? .week
         let rows = traffic.proxies
             .map { proxy in (proxy: proxy, bytes: traffic.bytes(proxy.id, span), accounts: admin.accounts.filter { $0.proxyID == proxy.id }.count) }
@@ -113,9 +102,6 @@ struct ProxyTrafficPanel: View {
                     line(row.proxy, row.bytes, accounts: row.accounts, share: top > 0 ? Double(row.bytes.sum) / Double(top) : 0)
                 }
             }
-            Text(["自 \(traffic.sinceText ?? "—") 记录", "服务器到代理之间的流量，约 5 分钟更新一次"].joined(separator: " · "))
-                .font(.system(size: 10.5)).foregroundStyle(.tertiary).monospacedDigit()
-                .padding(.horizontal, 2).padding(.top, 7)
         }
     }
 
@@ -131,7 +117,7 @@ struct ProxyTrafficPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             amount("arrow.up", bytes.up, Color(red: 0.55, green: 0.36, blue: 0.96)).frame(width: 72, alignment: .trailing)
             amount("arrow.down", bytes.down, Color(red: 0.16, green: 0.66, blue: 0.36)).frame(width: 72, alignment: .trailing)
-            TrafficShare(fraction: share).frame(width: 70).opacity(idle ? 0 : 1)
+            Share(fraction: share).frame(width: 70).opacity(idle ? 0 : 1)
             Text(idle ? "0" : ProxyTraffic.text(bytes.sum)).font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(idle ? Color.secondary : Color.primary)
                 .frame(width: 64, alignment: .trailing)
@@ -150,20 +136,5 @@ struct ProxyTrafficPanel: View {
                 Text(ProxyTraffic.text(value)).font(.system(size: 11.5)).lineLimit(1)
             }
         }
-    }
-}
-
-/// A proxy's share of the busiest one, as a hairline (the same as 用户's).
-private struct TrafficShare: View {
-    let fraction: Double
-
-    var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.07))
-                Capsule().fill(Color.primary.opacity(0.55)).frame(width: max(geo.size.width * min(1, fraction), 2))
-            }
-        }
-        .frame(height: 3)
     }
 }

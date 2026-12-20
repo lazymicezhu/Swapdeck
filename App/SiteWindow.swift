@@ -116,7 +116,7 @@ private struct OverviewPane: View {
             if admin.signedIn {
                 figures.padding(.top, 24)
                 server.padding(.top, 26)
-                if admin.traffic != nil { ProxyTrafficPanel().padding(.top, 24) }
+                if let traffic = admin.traffic, !traffic.proxies.isEmpty { ProxyTrafficPanel(traffic: traffic).padding(.top, 24) }
                 PoolPanel().padding(.top, 24)
             }
             if !all.isEmpty {
@@ -336,12 +336,11 @@ private struct BigFigure: View {
     let value: String
     let unit: String
     let label: String
-    var tint: Color? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 1) {
-                Text(value).font(.system(size: 22, weight: .semibold)).tracking(-0.4).foregroundStyle(tint ?? Color.primary)
+                Text(value).font(.system(size: 22, weight: .semibold)).tracking(-0.4).foregroundStyle(Color.primary)
                 if !unit.isEmpty { Text(unit).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary) }
             }
             .lineLimit(1).minimumScaleFactor(0.7)
@@ -352,8 +351,8 @@ private struct BigFigure: View {
     }
 }
 
-/// A user's share of the top spender, as a hairline.
-private struct Share: View {
+/// A share of the biggest, as a hairline: a user's of the top spender, a proxy's of the busiest, a fingerprint's odds.
+struct Share: View {
     let fraction: Double
 
     var body: some View {
@@ -422,22 +421,16 @@ private struct AccountLine: View {
 
 // MARK: One account
 
+/// An account's page. What a check under way changes (`live`) is read only by the buttons and the two check
+/// sections, each a view of its own, so a reply coming in a word at a time does not draw the whole page again.
 private struct AccountPane: View {
     let account: SiteAccount
-    private var checks = CheckStore.shared
-    private var runner = SiteRunner.shared
     private var history = UsageHistory.shared
-    @State private var allCiallo = false
-    @State private var allFingerprints = false
-    /// The fingerprint whose candidates are open.
-    @State private var openFingerprint: String?
 
     init(account: SiteAccount) { self.account = account }
 
     var body: some View {
-        let live = checks.live[account.name] ?? CheckLive()
-        let preparing = account.server.map { checks.preparing.contains($0.id) } ?? false
-        let busy = live.running || live.fingerprinting || preparing || runner.waiting.contains(account.name)
+        let usage = account.server.map { history.records(for: $0.id) } ?? []
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -450,18 +443,7 @@ private struct AccountPane: View {
                     }
                 }
                 Spacer(minLength: 12)
-                if account.checkable {
-                    LeadButton(title: live.running ? "停止" : "Ciallo", quiet: live.running) {
-                        live.running ? runner.stop() : runner.begin(account, .ciallo)
-                    }
-                    .disabled(busy && !live.running).opacity(busy && !live.running ? 0.35 : 1)
-                    LeadButton(title: live.fingerprinting ? "停止" : "指纹", quiet: true) {
-                        live.fingerprinting ? runner.stop() : runner.begin(account, .fingerprint)
-                    }
-                    .disabled((busy && !live.fingerprinting) || !checks.hasFingerprintEnv)
-                    .opacity((busy && !live.fingerprinting) || !checks.hasFingerprintEnv ? 0.35 : 1)
-                    .help(checks.hasFingerprintEnv ? "三轮采样，看回答的是不是这个模型" : "还没有安装指纹环境：在左下角的菜单里安装")
-                }
+                if account.checkable { AccountCheckButtons(account: account) }
             }
             if let server = account.server {
                 facts(server).padding(.top, 22)
@@ -470,14 +452,14 @@ private struct AccountPane: View {
                     WindowCard(title: "7 天", window: server.sevenDay)
                 }
                 .padding(.top, 14)
-                UsageOverview(records: history.records(for: server.id)).padding(.top, 26)
+                UsageOverview(records: usage).padding(.top, 26)
             }
             if account.checkable || account.gone { CheckLanes(accounts: [account], opens: false, until: account.gone ? account.lastSeen : nil).padding(.top, 26) }
-            if let server = account.server {
-                UsageDetails(records: history.records(for: server.id)).padding(.top, 26)
+            if account.server != nil {
+                UsageDetails(records: usage).padding(.top, 26)
             }
-            ciallo(live).padding(.top, 26)
-            fingerprint(live).padding(.top, 26)
+            CialloSection(account: account).padding(.top, 26)
+            FingerprintSection(account: account).padding(.top, 26)
             if account.gone {
                 HStack(spacing: 12) {
                     Text("不会再检测，也没有配额").font(.system(size: 11)).foregroundStyle(.tertiary)
@@ -551,9 +533,59 @@ private struct AccountPane: View {
         return Int(value).formatted()
     }
 
-    // MARK: Ciallo
+    /// The last row of a list cut short: show the rest, or fold it again.
+    static func more(_ title: String, _ action: @escaping () -> Void) -> some View {
+        HStack {
+            SiteLink(title: title, action: action)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+    }
 
-    @ViewBuilder private func ciallo(_ live: CheckLive) -> some View {
+    static func quiet(_ text: String) -> some View {
+        SiteSheet {
+            Text(text).font(.system(size: 12)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 12)
+        }
+    }
+}
+
+/// Ciallo and 指纹 at the top of an account's page, or 停止 for the one running.
+private struct AccountCheckButtons: View {
+    let account: SiteAccount
+    private var checks = CheckStore.shared
+    private var runner = SiteRunner.shared
+
+    init(account: SiteAccount) { self.account = account }
+
+    var body: some View {
+        let live = checks.live[account.name] ?? CheckLive()
+        let preparing = account.server.map { checks.preparing.contains($0.id) } ?? false
+        let busy = live.running || live.fingerprinting || preparing || runner.waiting.contains(account.name)
+        LeadButton(title: live.running ? "停止" : "Ciallo", quiet: live.running) {
+            live.running ? runner.stop() : runner.begin(account, .ciallo)
+        }
+        .disabled(busy && !live.running).opacity(busy && !live.running ? 0.35 : 1)
+        LeadButton(title: live.fingerprinting ? "停止" : "指纹", quiet: true) {
+            live.fingerprinting ? runner.stop() : runner.begin(account, .fingerprint)
+        }
+        .disabled((busy && !live.fingerprinting) || !checks.hasFingerprintEnv)
+        .opacity((busy && !live.fingerprinting) || !checks.hasFingerprintEnv ? 0.35 : 1)
+        .help(checks.hasFingerprintEnv ? "三轮采样，看回答的是不是这个模型" : "还没有安装指纹环境：在左下角的菜单里安装")
+    }
+}
+
+// MARK: Ciallo
+
+private struct CialloSection: View {
+    let account: SiteAccount
+    private var checks = CheckStore.shared
+    @State private var allCiallo = false
+
+    init(account: SiteAccount) { self.account = account }
+
+    var body: some View {
+        let live = checks.live[account.name] ?? CheckLive()
         let records = Array(checks.records(for: account.name).reversed())
         let judged = records.filter { !$0.quota }
         let good = judged.filter { $0.verdict == .normal }.count, bad = judged.filter { $0.verdict == .abnormal }.count
@@ -564,11 +596,11 @@ private struct AccountPane: View {
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "Ciallo", note: note) { Text("\(checks.model) · \(checks.effort)").monospacedDigit() }
             if account.gone && records.isEmpty {
-                quiet("没有 Ciallo 记录")
+                AccountPane.quiet("没有 Ciallo 记录")
             } else if !account.checkable && records.isEmpty {
-                quiet("Ciallo 检测只支持 OpenAI 账号")
+                AccountPane.quiet("Ciallo 检测只支持 OpenAI 账号")
             } else if records.isEmpty && !live.running {
-                quiet("还没有检测过")
+                AccountPane.quiet("还没有检测过")
             } else {
                 SiteSheet {
                     CheckReply(account: account).padding(14)
@@ -578,17 +610,28 @@ private struct AccountPane: View {
                     }
                     if records.count > 5 {
                         Hairline()
-                        more(allCiallo ? "收起" : "显示全部 \(min(records.count, 100)) 条") { allCiallo.toggle() }
+                        AccountPane.more(allCiallo ? "收起" : "显示全部 \(min(records.count, 100)) 条") { allCiallo.toggle() }
                     }
                 }
             }
         }
     }
+}
 
-    // MARK: 指纹
+// MARK: 指纹
 
-    @ViewBuilder private func fingerprint(_ live: CheckLive) -> some View {
-        let records = Array(checks.fingerprints.filter { $0.account == account.name }.reversed())
+private struct FingerprintSection: View {
+    let account: SiteAccount
+    private var checks = CheckStore.shared
+    @State private var allFingerprints = false
+    /// The fingerprint whose candidates are open.
+    @State private var openFingerprint: String?
+
+    init(account: SiteAccount) { self.account = account }
+
+    var body: some View {
+        let live = checks.live[account.name] ?? CheckLive()
+        let records = Array(checks.fingerprints(for: account.name).reversed())
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "指纹", note: records.isEmpty ? nil : "\(records.count) 次") {
                 if !checks.hasFingerprintEnv {
@@ -644,28 +687,12 @@ private struct AccountPane: View {
                     }
                     if records.count > 5 {
                         Hairline()
-                        more(allFingerprints ? "收起" : "显示全部 \(min(records.count, 30)) 条") { allFingerprints.toggle() }
+                        AccountPane.more(allFingerprints ? "收起" : "显示全部 \(min(records.count, 30)) 条") { allFingerprints.toggle() }
                     }
                 }
             } else {
-                quiet(account.gone ? "没有指纹记录" : !account.checkable ? "指纹检测只支持 OpenAI 账号" : checks.hasFingerprintEnv ? "还没有检测过" : "还没有安装指纹检测环境")
+                AccountPane.quiet(account.gone ? "没有指纹记录" : !account.checkable ? "指纹检测只支持 OpenAI 账号" : checks.hasFingerprintEnv ? "还没有检测过" : "还没有安装指纹检测环境")
             }
-        }
-    }
-
-    /// The last row of a list cut short: show the rest, or fold it again.
-    private func more(_ title: String, _ action: @escaping () -> Void) -> some View {
-        HStack {
-            SiteLink(title: title, action: action)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14).padding(.vertical, 8)
-    }
-
-    private func quiet(_ text: String) -> some View {
-        SiteSheet {
-            Text(text).font(.system(size: 12)).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 12)
         }
     }
 }

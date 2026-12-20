@@ -75,7 +75,7 @@ enum Demo {
         }
 
         let overview = ServerOverview(healthScore: 98, cpu: 23, memoryUsedMB: 3277, memoryTotalMB: 7987, memoryPercent: 41, dbOK: true,
-                                      redisOK: true, queueDepth: 0, qps: 0.3, qpsPeak: 1.4, tps: 1180, errorRate: 0.002, sla: 99.8,
+                                      redisOK: true, queueDepth: 0, qps: 0.3, qpsPeak: 1.4,
                                       ttftP50: 1800, durationP50: 6400, requests: 312, tokens: 18_200_000)
         let ranking = [
             ServerUserRank(id: 1, email: "lazymicezhu@gmail.com", username: "lazymice", cost: 21.38, requests: 312, tokens: 12_400_000),

@@ -158,6 +158,12 @@ final class CheckStore {
     private(set) var latestFingerprint: [String: FingerprintRecord] = [:]
     private(set) var lastSeen: [String: Date] = [:]
     private(set) var recordedLabels: [String: String] = [:]
+    /// The records by account, in the order kept, and the keys by name: built when the records change, not on every draw.
+    private(set) var recordsByAccount: [String: [CheckRecord]] = [:]
+    private(set) var printsByAccount: [String: [FingerprintRecord]] = [:]
+    private(set) var keyByName: [String: CheckKey] = [:]
+    /// Every name with a key, a check or a fingerprint kept.
+    private(set) var knownNames: Set<String> = []
     /// Accounts whose key is being opened on the server, by id; and by name those still waiting for theirs.
     private(set) var preparing: Set<Int> = []
     private(set) var waiting: Set<String> = []
@@ -167,6 +173,7 @@ final class CheckStore {
     private(set) var installing = false
     private(set) var message: String?
     private var messageTask: Task<Void, Never>?
+    private var installTask: Task<Void, Never>?
 
     private struct Run {
         let kind: CheckKind
@@ -176,6 +183,8 @@ final class CheckStore {
         var fatal: String?
     }
     private var runs: [String: Run] = [:]
+    /// What follows each check's events, so signing out can stop it.
+    private var readers: [String: Task<Void, Never>] = [:]
     private var ended: Set<String> = []
     private var stopping = false
     private var ids: [String: Int] = [:]
@@ -192,14 +201,21 @@ final class CheckStore {
         }
     }
 
-    func hasKey(_ name: String) -> Bool { keys.contains { $0.name == name } }
-    func records(for name: String) -> [CheckRecord] { history.filter { $0.account == name } }
+    func hasKey(_ name: String) -> Bool { keyByName[name] != nil }
+    func records(for name: String) -> [CheckRecord] { recordsByAccount[name] ?? [] }
+    func prints(for name: String) -> [FingerprintRecord] { printsByAccount[name] ?? [] }
 
-    /// Signed out: nothing of the last admin's is kept.
+    /// Signed out: nothing of the last admin's is kept, and nothing still under way for them goes on.
     func clear() {
+        for reader in readers.values { reader.cancel() }
+        readers = [:]
+        installTask?.cancel(); installTask = nil
+        messageTask?.cancel(); messageTask = nil
         keys = []; history = []; fingerprints = []; loaded = false
         live = [:]; latest = [:]; latestFingerprint = [:]; lastSeen = [:]; recordedLabels = [:]
+        recordsByAccount = [:]; printsByAccount = [:]; keyByName = [:]; knownNames = []
         preparing = []; waiting = []; fingerprintStatus = nil; runs = [:]; ended = []; stopping = false; ids = [:]
+        strangers = []; hasFingerprintEnv = false; installing = false
         message = nil
     }
 
@@ -209,16 +225,21 @@ final class CheckStore {
         #if targetEnvironment(simulator)
         if AdminStore.demoMode { return }
         #endif
-        switch await AdminStore.shared.checks("data") {
+        let admin = AdminStore.shared, session = admin.session
+        let result = await admin.checks("data")
+        // Signed out (or in again) while it was read: it belongs to no one shown now.
+        guard admin.current(session) else { return }
+        switch result {
         case .failure(let failure):
-            if failure.status != 401 || AdminStore.shared.signedIn { say("读取检测数据失败：\(failure.message)") }
+            say("读取检测数据失败：\(failure.message)")
         case .success(let data):
             guard let bundle = try? JSONDecoder().decode(CheckBundle.self, from: data) else { say("检测数据无法解析"); return }
-            apply(bundle)
+            apply(bundle, session: session)
         }
     }
 
-    private func apply(_ bundle: CheckBundle) {
+    private func apply(_ bundle: CheckBundle, session: Int) {
+        guard AdminStore.shared.current(session) else { return }
         loaded = true
         keys = bundle.configured_accounts
         history = bundle.history
@@ -242,15 +263,21 @@ final class CheckStore {
 
     private func reindex() {
         var seen: [String: Date] = [:], labels: [String: String] = [:]
+        var byAccount: [String: [CheckRecord]] = [:], printsBy: [String: [FingerprintRecord]] = [:]
         for record in history {
             labels[record.account] = record.label
+            byAccount[record.account, default: []].append(record)
             if let date = record.date, date > seen[record.account] ?? .distantPast { seen[record.account] = date }
         }
         for print in fingerprints {
             if let label = print.label, labels[print.account] == nil { labels[print.account] = label }
+            printsBy[print.account, default: []].append(print)
             if let date = print.date, date > seen[print.account] ?? .distantPast { seen[print.account] = date }
         }
         lastSeen = seen; recordedLabels = labels
+        recordsByAccount = byAccount; printsByAccount = printsBy
+        keyByName = Dictionary(keys.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        knownNames = Set(keyByName.keys).union(byAccount.keys).union(printsBy.keys)
     }
 
     // MARK: Checking
@@ -269,7 +296,9 @@ final class CheckStore {
             if let id = account.server?.id { item["id"] = id }
             return item
         }]
+        let session = AdminStore.shared.session
         let reply = await AdminStore.shared.checks("run", body: body)
+        guard AdminStore.shared.current(session) else { return }
         guard case .success(let data) = reply,
               let id = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["job"] as? String else {
             if case .failure(let failure) = reply { say("没能开始检测：\(failure.message)") } else { say("检测服务的回应无法解析") }
@@ -332,35 +361,47 @@ final class CheckStore {
 
     private func follow(_ id: String, kind: CheckKind, names: [String]) {
         runs[id] = Run(kind: kind, names: names)
-        Task { await read(id) }
+        let session = AdminStore.shared.session
+        readers[id] = Task { await read(id, session: session) }
     }
 
-    /// Takes the check's events as they come, picking up where it left off when the stream drops, until its end.
-    private func read(_ id: String) async {
-        var failures = 0, renew = false
-        while let run = runs[id] {
-            guard let token = await AdminStore.shared.token(renew: renew) else {
-                lose(id, "登录已失效，看不到这次检测的进度了。"); return
+    /// Takes the check's events as they come, picking up where it left off when the stream drops, until its end —
+    /// or until signing out, after which nothing it reads is written.
+    private func read(_ id: String, session: Int) async {
+        let admin = AdminStore.shared
+        defer { if admin.current(session) { readers[id] = nil } }
+        var failures = 0, stale: String?
+        while let run = runs[id], admin.current(session), !Task.isCancelled {
+            guard var token = admin.token else { lose(id, "登录已失效，看不到这次检测的进度了。"); return }
+            if let old = stale {
+                stale = nil
+                switch await admin.renew(after: old) {
+                case .renewed(let fresh): token = fresh
+                case .rejected: lose(id, "登录已失效，看不到这次检测的进度了。"); return
+                case .failed: break
+                }
+                guard admin.current(session), runs[id] != nil else { return }
             }
-            renew = false
             let inbox = Inbox()
             let from = run.received
             let status: Int
+            let stream = Task.detached(priority: .userInitiated) { () throws -> Int in
+                let (lines, status) = try await API.checkEvents(job: id, from: from, token: token)
+                guard status == 200 else { return status }
+                for try await line in lines {
+                    if inbox.put(line) { Task { @MainActor in self.drain(id, inbox, session: session) } }
+                }
+                return status
+            }
             do {
-                status = try await Task.detached(priority: .userInitiated) {
-                    let (lines, status) = try await API.checkEvents(job: id, from: from, token: token)
-                    guard status == 200 else { return status }
-                    for try await line in lines {
-                        if inbox.put(line) { Task { @MainActor in self.drain(id, inbox) } }
-                    }
-                    return status
-                }.value
+                status = try await withTaskCancellationHandler { try await stream.value } onCancel: { stream.cancel() }
             } catch { status = 0 }
-            drain(id, inbox)
+            guard admin.current(session), !Task.isCancelled else { return }
+            drain(id, inbox, session: session)
             guard runs[id] != nil else { return }
             switch status {
             case 200: failures = 0
-            case 401: renew = true; failures += 1
+            case 401: stale = token; failures += 1
             case 404: lose(id, "服务器上已经找不到这次检测了。"); return
             default: failures += 1
             }
@@ -369,7 +410,8 @@ final class CheckStore {
         }
     }
 
-    private func drain(_ id: String, _ inbox: Inbox) {
+    private func drain(_ id: String, _ inbox: Inbox, session: Int) {
+        guard AdminStore.shared.current(session) else { return }
         for line in inbox.take() {
             guard runs[id] != nil else { return }
             guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
@@ -512,6 +554,9 @@ final class CheckStore {
     /// 正常 or 异常 by hand, or nil to clear.
     func mark(_ record: CheckRecord, _ value: String?) {
         for i in history.indices where history[i].id == record.id { history[i].mark = value }
+        if let list = recordsByAccount[record.account] {
+            for i in list.indices where list[i].id == record.id { recordsByAccount[record.account]?[i].mark = value }
+        }
         if latest[record.account]?.id == record.id { latest[record.account]?.mark = value }
         Task {
             let done = await script(["--mark", record.time, record.account, value ?? "清除"])
@@ -592,21 +637,33 @@ final class CheckStore {
         await AdminStore.shared.refresh()
     }
 
-    /// Has the service build the fingerprint check's Python environment on the server, and waits for it.
+    /// Has the service build the fingerprint check's Python environment on the server, and waits for it. Signing
+    /// out stops the waiting.
     func installFingerprintEnv() async {
         guard !installing else { return }
         installing = true
-        defer { installing = false }
+        let task = Task { await install(session: AdminStore.shared.session) }
+        installTask = task
+        await task.value
+        if installTask == task { installTask = nil }
+    }
+
+    private func install(session: Int) async {
+        let admin = AdminStore.shared
+        func current() -> Bool { admin.current(session) && !Task.isCancelled }
+        defer { if current() { installing = false } }
         say("正在服务器上安装指纹检测环境…")
-        if case .failure(let failure) = await AdminStore.shared.checks("setup-fingerprint", method: "POST") {
-            say("安装失败：\(failure.message)"); return
-        }
+        let started = await admin.checks("setup-fingerprint", method: "POST")
+        guard current() else { return }
+        if case .failure(let failure) = started { say("安装失败：\(failure.message)"); return }
         var problem: String?
         for _ in 0..<200 {
             try? await Task.sleep(for: .seconds(3))
-            guard case .success(let data) = await AdminStore.shared.checks("data"),
-                  let bundle = try? JSONDecoder().decode(CheckBundle.self, from: data) else { continue }
-            apply(bundle)
+            guard current() else { return }
+            let read = await admin.checks("data")
+            guard current() else { return }
+            guard case .success(let data) = read, let bundle = try? JSONDecoder().decode(CheckBundle.self, from: data) else { continue }
+            apply(bundle, session: session)
             installing = true
             if bundle.fingerprint_installing != true { problem = bundle.fingerprint_setup_error; break }
         }

@@ -29,6 +29,7 @@ Key 在 Ciallo.app 的「管理 Key」里增删，存在 ciallo.config.json。�
 
 import csv
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -39,6 +40,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -158,7 +160,6 @@ def rename_accounts(renames):
         kept.append(a)
     cfg["accounts"] = kept
     write_json(CONFIG_PATH, cfg, private=True)
-    os.chmod(CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.bak-rename-{stamp}"), 0o600)
 
     for path in (HISTORY_PATH, HERE / "fingerprint.jsonl"):
         if not path.exists():
@@ -183,14 +184,15 @@ def rename_accounts(renames):
             tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
             os.replace(tmp, path)
 
-    marks, moved = read_marks(), {}
-    for key, value in marks.items():
-        when, _, account = key.partition("|")
-        to = renames.get(account)
-        moved[mark_key(when, to["name"]) if to else key] = value
-    if moved != marks:
-        backup(MARKS_PATH)
-        write_json(MARKS_PATH, moved)
+    with marks_locked():
+        marks, moved = read_marks(strict=True), {}
+        for key, value in marks.items():
+            when, _, account = key.partition("|")
+            to = renames.get(account)
+            moved[mark_key(when, to["name"]) if to else key] = value
+        if moved != marks:
+            backup(MARKS_PATH)
+            write_json(MARKS_PATH, moved)
     return count
 
 
@@ -219,25 +221,28 @@ def forget_accounts(names):
     for path in (HISTORY_PATH, HERE / "fingerprint.jsonl"):
         if not path.exists():
             continue
-        lines = []
+        lines, changed = [], False
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 if json.loads(line).get("account") in names:
-                    removed += 1
+                    removed, changed = removed + 1, True
                     continue
             except Exception:
                 pass
             lines.append(line)
+        if not changed:
+            continue
         backup(path)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         os.replace(tmp, path)
 
-    marks = read_marks()
-    left = {k: v for k, v in marks.items() if k.partition("|")[2] not in names}
-    if left != marks:
-        backup(MARKS_PATH)
-        write_json(MARKS_PATH, left)
+    with marks_locked():
+        marks = read_marks(strict=True)
+        left = {k: v for k, v in marks.items() if k.partition("|")[2] not in names}
+        if left != marks:
+            backup(MARKS_PATH)
+            write_json(MARKS_PATH, left)
     return removed
 
 
@@ -639,23 +644,39 @@ def mark_key(when, account):
     return f"{when}|{account}"
 
 
-def read_marks():
+@contextmanager
+def marks_locked():
+    """改 marks.json（读、改、写）时一次只有一个，同时打的标记不会互相覆盖。"""
+    with open(MARKS_PATH.with_name(MARKS_PATH.name + ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def read_marks(strict=False):
+    """strict：要改了再写回去时用，读不懂就报错退出，免得当成空表把全部标记覆盖掉；只是看的话当没有标记。"""
     if not MARKS_PATH.exists():
         return {}
     try:
-        return json.loads(MARKS_PATH.read_text(encoding="utf-8"))
-    except Exception:
+        marks = json.loads(MARKS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(marks, dict):
+            raise ValueError("不是 JSON 对象")
+        return marks
+    except Exception as exc:
+        if strict:
+            raise SystemExit(f"marks.json 读不懂（{exc}），先修好或挪走它再改标记。")
+        print(f"marks.json 读不懂，先不显示人工标记：{exc}", file=sys.stderr)
         return {}
 
 
 def set_mark(when, account, value):
     """人工标记单独存在 marks.json，不改动 history.jsonl。value 不是正常/异常就清除。"""
-    marks = read_marks()
-    if value in MARK_VALUES:
-        marks[mark_key(when, account)] = value
-    else:
-        marks.pop(mark_key(when, account), None)
-    write_json(MARKS_PATH, marks)
+    with marks_locked():
+        marks = read_marks(strict=True)
+        if value in MARK_VALUES:
+            marks[mark_key(when, account)] = value
+        else:
+            marks.pop(mark_key(when, account), None)
+        write_json(MARKS_PATH, marks)
 
 
 def read_history():
@@ -673,7 +694,7 @@ def read_history():
     return out
 
 
-def history_runs(limit):
+def history_runs(limit=None):
     """按检测批次分组，新的在前。"""
     runs = []
     for r in read_history():
@@ -685,10 +706,11 @@ def history_runs(limit):
 
 
 def history_text(limit=10, reply_limit=90):
-    runs = history_runs(limit)
+    every = history_runs()
+    runs = every[:limit]
     if not runs:
         return "还没有检测记录。"
-    total_runs = len(history_runs(10 ** 9))
+    total_runs = len(every)
     lines = [f"最近 {len(runs)} 次检测（共 {total_runs} 次）", ""]
     for when, records in runs:
         try:
@@ -983,13 +1005,14 @@ def main(args):
         set_mark(args[1], args[2], args[3])
         return 0
     if args and args[0] == "--auto-mark":
-        marks, count = read_marks(), 0
-        for r in read_history():
-            m = auto_mark(r)
-            if m and not r.get("mark"):
-                marks[mark_key(r.get("time"), r.get("account"))] = m
-                count += 1
-        write_json(MARKS_PATH, marks)
+        with marks_locked():
+            marks, count = read_marks(strict=True), 0
+            for r in read_history():
+                m = auto_mark(r)
+                if m and not r.get("mark"):
+                    marks[mark_key(r.get("time"), r.get("account"))] = m
+                    count += 1
+            write_json(MARKS_PATH, marks)
         print(f"补标了 {count} 条。")
         return 0
     if args and args[0] in ("--stats", "--stats-json"):

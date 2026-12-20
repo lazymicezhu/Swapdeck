@@ -80,7 +80,7 @@ enum RelayUsage {
             var out: [String: Double] = [:]
             for row in daily {
                 guard let date = row["date"] as? String else { continue }
-                out[date] = number(row["actual_cost"]) ?? number(row["cost"]) ?? 0
+                out[date] = JSON.number(row["actual_cost"]) ?? JSON.number(row["cost"]) ?? 0
             }
             return out
         }
@@ -100,7 +100,7 @@ enum RelayUsage {
                   object["success"] as? Bool != false, let rows = object["data"] as? [[String: Any]] else { continue }
             var out: [String: Double] = [:]
             for row in rows {
-                guard let at = number(row["created_at"]), let quota = number(row["quota"]) else { continue }
+                guard let at = JSON.number(row["created_at"]), let quota = JSON.number(row["quota"]) else { continue }
                 out[UsageStore.dayKey(Date(timeIntervalSince1970: at)), default: 0] += quota / 500_000
             }
             return out
@@ -115,13 +115,6 @@ enum RelayUsage {
         guard let (data, response) = try? await session.data(for: request),
               let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
-
-    static func number(_ value: Any?) -> Double? {
-        if let d = value as? Double { return d }
-        if let i = value as? Int { return Double(i) }
-        if let s = value as? String { return Double(s) }
-        return nil
     }
 }
 
@@ -254,9 +247,11 @@ enum CodexTokenUsage {
     /// so the version only changes when what is read from the rollouts changes.
     struct Cache: Codable { var version = 7; var files: [String: FileProgress] = [:] }
 
-    /// Prices what was waiting for a price, into the file's own days, so it is fixed from now on.
-    private static func pricePending(_ p: inout FileProgress) {
-        guard var pending = p.pending else { return }
+    /// Prices what was waiting for a price, into the file's own days, so it is fixed from now on. True when
+    /// anything was priced.
+    private static func pricePending(_ p: inout FileProgress) -> Bool {
+        guard var pending = p.pending else { return false }
+        var priced = false
         for (day, keys) in pending {
             guard let date = dayParser.date(from: day + " 12") else { continue }
             for (key, t) in keys {
@@ -267,10 +262,12 @@ enum CodexTokenUsage {
                 if usd > 0 { p.days[day, default: 0] += usd }
                 p.models[day, default: [:]][baseModel(parts[0]), default: TokenDay()].usd += usd
                 pending[day]?[key] = nil
+                priced = true
             }
             if pending[day]?.isEmpty == true { pending[day] = nil }
         }
         p.pending = pending.isEmpty ? nil : pending
+        return priced
     }
 
     /// yyyy-MM-dd at noon, local.
@@ -287,10 +284,18 @@ enum CodexTokenUsage {
         var missingPrice = false
     }
 
+    /// Caches from earlier versions, removed once per launch.
+    private static let oldCachesRemoved: Void = {
+        for old in ["codex-usage-v5.json", "codex-usage-v4.json", "codex-usage-v3.json", "codex-usage-v2.json", "codex-token-usage.json"] { Disk.remove(old) }
+    }()
+
     /// account id → day → USD, and account id → day → model → tokens.
     static func scan(signedIn: String?) -> Scan {
+        _ = oldCachesRemoved
         let home = CodexFiles.home
         var cache = Disk.read(Cache.self, "codex-usage-v7.json") ?? Cache()
+        /// The cache is written back only when a rollout was read, priced or dropped.
+        var changed = false
         let accounts = stateDB(home).map(threadAccounts(db:)) ?? [:]
         var result = Scan()
         var live = Set<String>()
@@ -320,37 +325,44 @@ enum CodexTokenUsage {
         for relative in order {
             guard let url = chosen[relative] else { continue }
             let compressed = url.path.hasSuffix(".zst")
-            do {
-                // Every rollout, however old: 用量's 全部 goes back to the first one. Old ones are read once, then cached.
-                let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-                let size = values?.fileSize ?? 0
-                var progress = cache.files[url.path] ?? FileProgress()
-                if compressed {
-                    // A compressed rollout no longer grows: read it whole, once.
-                    if progress.size != size || progress.offset == 0 {
-                        progress = FileProgress()
-                        if let data = try? Data(contentsOf: url), let plain = Zstd.decompress(data) { read(data: plain, into: &progress) }
-                    }
-                } else {
-                    if size < progress.offset { progress = FileProgress() }
-                    if size > progress.offset { read(url.path, into: &progress) }
+            // Every rollout, however old: 用量's 全部 goes back to the first one. Old ones are read once, then cached;
+            // one whose size hasn't changed is not opened again.
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+            let size = values?.fileSize ?? 0
+            let known = cache.files[url.path]
+            var progress = known ?? FileProgress()
+            if known == nil { changed = true }
+            if compressed {
+                // A compressed rollout no longer grows: read it whole, once.
+                if progress.size != size || progress.offset == 0 {
+                    progress = FileProgress()
+                    if let data = try? Data(contentsOf: url), let plain = Zstd.decompress(data) { read(data: plain, into: &progress) }
+                    changed = true
                 }
-                progress.size = size
-                pricePending(&progress)
-                if progress.pending?.keys.contains(where: { $0 >= lastWeek }) == true { result.missingPrice = true }
-                cache.files[url.path] = progress
-                live.insert(url.path)
-                let plainPath = compressed ? String(url.path.dropLast(4)) : url.path
-                guard let account = accounts[plainPath] ?? accounts[url.path] ?? signedIn else { continue }
-                for (day, usd) in progress.days { result.cost[account, default: [:]][day, default: 0] += usd }
-                for (day, models) in progress.models {
-                    for (model, tokens) in models { result.models[account, default: [:]][day, default: [:]][model, default: TokenDay()] += tokens }
+            } else {
+                if size < progress.offset { progress = FileProgress(); changed = true }
+                if size > progress.offset {
+                    let before = progress.offset
+                    read(url.path, into: &progress)
+                    if progress.offset != before { changed = true }
                 }
             }
+            if progress.size != size { progress.size = size; changed = true }
+            if pricePending(&progress) { changed = true }
+            if progress.pending?.keys.contains(where: { $0 >= lastWeek }) == true { result.missingPrice = true }
+            cache.files[url.path] = progress
+            live.insert(url.path)
+            let plainPath = compressed ? String(url.path.dropLast(4)) : url.path
+            guard let account = accounts[plainPath] ?? accounts[url.path] ?? signedIn else { continue }
+            for (day, usd) in progress.days { result.cost[account, default: [:]][day, default: 0] += usd }
+            for (day, models) in progress.models {
+                for (model, tokens) in models { result.models[account, default: [:]][day, default: [:]][model, default: TokenDay()] += tokens }
+            }
         }
+        let count = cache.files.count
         cache.files = cache.files.filter { live.contains($0.key) }
-        Disk.write(cache, "codex-usage-v7.json")
-        for old in ["codex-usage-v5.json", "codex-usage-v4.json", "codex-usage-v3.json", "codex-usage-v2.json", "codex-token-usage.json"] { Disk.remove(old) }
+        if cache.files.count != count { changed = true }
+        if changed { Disk.write(cache, "codex-usage-v7.json") }
         return result
     }
 
@@ -559,18 +571,22 @@ enum ClaudeTokenUsage {
         return data
     }
 
-    private static func pricePending(_ p: inout FileProgress) {
-        guard var pending = p.pending else { return }
+    /// True when anything was priced.
+    private static func pricePending(_ p: inout FileProgress) -> Bool {
+        guard var pending = p.pending else { return false }
+        var priced = false
         for (day, models) in pending {
             for (model, t) in models {
                 guard let r = rates(model) else { continue }
                 p.models[day, default: [:]][model, default: TokenDay()].usd += t.usd(r)
                 if let last = p.lastPending, day == p.lastDay, model == p.lastModel { p.last?.usd = last.usd(r); p.lastPending = nil }
                 pending[day]?[model] = nil
+                priced = true
             }
             if pending[day]?.isEmpty == true { pending[day] = nil }
         }
         p.pending = pending.isEmpty ? nil : pending
+        return priced
     }
 
     static var root: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects", isDirectory: true) }
@@ -580,6 +596,8 @@ enum ClaudeTokenUsage {
         var cache = Disk.read(Cache.self, "claude-usage-v1.json") ?? Cache()
         var result: ModelDays = [:]
         var seen = cache.seen.map(unpack) ?? []
+        /// The cache is written back only when a session was read or priced.
+        var changed = cache.seen == nil
         if cache.seen == nil {
             // Counted file by file until now: read the sessions still on disk again, this time matching messages
             // across files. Sessions Claude Code has deleted keep the totals they had.
@@ -596,21 +614,37 @@ enum ClaudeTokenUsage {
         // Oldest first, so a message is counted in the session it was written in, not in a later copy.
         sessions.sort { ($0.created, $0.url.path) < ($1.created, $1.url.path) }
         for (url, size, _) in sessions {
-            var progress = cache.files[url.path] ?? FileProgress()
-            if size < progress.offset { progress = FileProgress() }
-            if size > progress.offset { read(url.path, into: &progress, seen: &seen) }
-            progress.size = size
+            let known = cache.files[url.path]
+            var progress = known ?? FileProgress()
+            if known == nil { changed = true }
+            if size < progress.offset {
+                // Rewritten shorter: read it again from the top. Its messages are all in `seen` already, so the
+                // ones counted before are skipped and keep the totals they have here; only new ones are added.
+                progress.offset = 0
+                progress.lastID = nil; progress.lastDay = nil; progress.lastModel = nil; progress.last = nil; progress.lastPending = nil
+                changed = true
+            }
+            if size > progress.offset {
+                let before = progress.offset
+                read(url.path, into: &progress, seen: &seen)
+                if progress.offset != before { changed = true }
+            }
+            if progress.size != size { progress.size = size; changed = true }
             cache.files[url.path] = progress
         }
-        cache.seen = pack(seen)
-        for key in cache.files.keys where cache.files[key]?.pending != nil { pricePending(&cache.files[key]!) }
+        for key in cache.files.keys where cache.files[key]?.pending != nil {
+            if pricePending(&cache.files[key]!) { changed = true }
+        }
         // Claude Code deletes sessions after 30 days; what they used stays here, so 用量's 全部 keeps those days.
         for progress in cache.files.values {
             for (day, models) in progress.models {
                 for (model, tokens) in models { result[day, default: [:]][model, default: TokenDay()] += tokens }
             }
         }
-        Disk.write(cache, "claude-usage-v1.json")
+        if changed {
+            cache.seen = pack(seen)
+            Disk.write(cache, "claude-usage-v1.json")
+        }
         return result
     }
 
@@ -929,7 +963,11 @@ enum AntigravityTokenUsage {
         return result
     }
 
+    /// The cache from an earlier version, removed once per launch.
+    private static let oldCacheRemoved: Void = Disk.remove("antigravity-usage-v1.json")
+
     static func scan() -> Scan {
+        _ = oldCacheRemoved
         let fm = FileManager.default
         let gemini = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini", isDirectory: true)
         let dirs = [
@@ -953,7 +991,6 @@ enum AntigravityTokenUsage {
             }
         }
         if dirty { Disk.write(cache, "antigravity-usage-v2.json") }
-        Disk.remove("antigravity-usage-v1.json")
 
         var scan = Scan()
         for progress in cache.files.values {
@@ -1049,6 +1086,8 @@ final class UsageStore {
 
     /// Every balance reading feeds the trail, used only for relays without a per-day report.
     func recordBalance(_ id: UUID, credit: Double) {
+        // Unchanged since the last reading: nothing to record or save.
+        if trails[id]?.last == credit { return }
         let today = Self.dayKey(Date())
         var trail = trails[id] ?? BalanceTrail(last: credit, days: [:])
         let change = trail.last - credit

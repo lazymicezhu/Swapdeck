@@ -19,6 +19,32 @@ enum Disk {
         try? data.write(to: url(name), options: .atomic)
     }
     static func remove(_ name: String) { try? FileManager.default.removeItem(at: url(name)) }
+
+    /// Replaces `url` with `data` in one step: written to a temporary file beside it with `mode`, then renamed over,
+    /// so a reader never sees half a file. False when either step fails (the temporary file is cleaned up).
+    static func replace(_ url: URL, with data: Data, mode: Int) -> Bool {
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".swapdeck-\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: mode]) else { return false }
+        guard rename(temporary.path, url.path) == 0 else { try? FileManager.default.removeItem(at: temporary); return false }
+        return true
+    }
+}
+
+/// Loosely typed JSON, as other tools' files and relay APIs return it.
+enum JSON {
+    /// A file holding a JSON object; nil when it is missing, unreadable or not an object.
+    static func object(at url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// A number sent as a number or as a string.
+    static func number(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let s = value as? String { return Double(s) }
+        return nil
+    }
 }
 
 extension JSONDecoder {
@@ -81,13 +107,7 @@ enum Secrets {
     private static func commit(_ record: Record) throws {
         try prepare()
         let data = try JSONEncoder().encode(record)
-        let temporary = directory.appendingPathComponent(".credentials-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw Failure.fileAccess
-        }
-        guard rename(temporary.path, file.path) == 0 else {
-            try? FileManager.default.removeItem(at: temporary); throw Failure.fileAccess
-        }
+        guard Disk.replace(file, with: data, mode: 0o600) else { throw Failure.fileAccess }
         cached = record
     }
 }
@@ -147,15 +167,15 @@ enum RelayBalance {
     static func read(root: URL, key: String) async -> Result<Reading, Failure> {
         let newAPI = await getJSON(root.appendingPathComponent("api/usage/token/"), key: key)
         if case .success(let object) = newAPI, let data = object["data"] as? [String: Any], data["object"] as? String == "token_usage" {
-            let account = number((data["user_quota"] as? [String: Any])?["total_available"])
-            let own = number(data["total_available"])
+            let account = JSON.number((data["user_quota"] as? [String: Any])?["total_available"])
+            let own = JSON.number(data["total_available"])
             let available = (data["unlimited_quota"] as? Bool ?? false) ? (account ?? own) : (own ?? account)
             if let available { return .success(Reading(credit: available / 500_000)) }
         }
         if case .failure(let failure) = newAPI, failure.status == 401 || failure.status == 403 { return .failure(failure) }
         switch await getJSON(root.appendingPathComponent("v1/usage"), key: key) {
         case .success(let object):
-            if let balance = number(object["balance"]) ?? number(object["remaining"]) {
+            if let balance = JSON.number(object["balance"]) ?? JSON.number(object["remaining"]) {
                 return .success(Reading(credit: balance, quota: quota(object)))
             }
             return .failure(Failure(status: 404, message: "无余额接口"))
@@ -196,8 +216,8 @@ enum RelayBalance {
     /// A window starts with its first request and resets `seconds` later. Not started, or already past its end, it is
     /// full and has no reset time yet (distantPast, so no countdown shows).
     private static func window(_ sub: [String: Any], _ prefix: String, seconds: Double) -> CodexWindow? {
-        guard let limit = number(sub["\(prefix)_limit_usd"]), limit > 0 else { return nil }
-        let used = number(sub["\(prefix)_usage_usd"]) ?? 0
+        guard let limit = JSON.number(sub["\(prefix)_limit_usd"]), limit > 0 else { return nil }
+        let used = JSON.number(sub["\(prefix)_usage_usd"]) ?? 0
         if let start = date(sub["\(prefix)_window_start"]), start.addingTimeInterval(seconds) > Date() {
             return CodexWindow(usedPercent: min(100, max(0, used / limit * 100)), seconds: seconds, resetAt: start.addingTimeInterval(seconds),
                                leftUSD: max(0, limit - used))
@@ -210,13 +230,6 @@ enum RelayBalance {
         guard let text = value as? String else { return nil }
         let plain = text.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
         return ISO8601DateFormatter().date(from: plain)
-    }
-
-    private static func number(_ value: Any?) -> Double? {
-        if let d = value as? Double { return d }
-        if let i = value as? Int { return Double(i) }
-        if let s = value as? String { return Double(s) }
-        return nil
     }
 }
 

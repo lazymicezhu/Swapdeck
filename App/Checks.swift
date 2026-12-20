@@ -14,7 +14,7 @@ enum CheckFiles {
     nonisolated static let dir = Disk.base.appendingPathComponent("Ciallo", isDirectory: true)
     nonisolated static var venvPython: String { dir.appendingPathComponent(".venv/bin/python").path }
     nonisolated static var cliFingerprintScript: String { dir.appendingPathComponent("cli_fingerprint.py").path }
-    private static let scripts = ["ciallo.py", "fingerprint.py", "cli_fingerprint.py", "setup_fingerprint.sh", "codex_ciallo_context.json"]
+    private static let scripts = ["ciallo.py", "fingerprint.py", "cli_fingerprint.py", "setup_fingerprint.sh"]
 
     /// The scripts become the ones built into the app.
     static func prepare() {
@@ -206,6 +206,14 @@ final class CheckStore {
     /// fingerprint, and the name the records last gave it (fingerprints only where no check gives one).
     private(set) var lastSeen: [String: Date] = [:]
     private(set) var recordedLabels: [String: String] = [:]
+    /// The records again by account name, oldest first, so one account's page does not sift all of them; and the
+    /// ids already here, so a result that comes again is not taken twice.
+    private var checksByAccount: [String: [CheckRecord]] = [:]
+    private var printsByAccount: [String: [FingerprintRecord]] = [:]
+    /// Every account name with a check or fingerprint here.
+    private(set) var recordedNames: Set<String> = []
+    @ObservationIgnored private var checkIDs: Set<String> = []
+    @ObservationIgnored private var printIDs: Set<String> = []
     /// Accounts whose key is being opened on the server, by id; and by name those of a check under way still
     /// waiting for theirs, behind the ones ahead of them.
     private(set) var preparing: Set<Int> = []
@@ -233,8 +241,10 @@ final class CheckStore {
     private var stopping = false
     /// The server's id of each account a check was asked for, to tell which one's key is being opened.
     private var ids: [String: Int] = [:]
+    /// Accounts of a check asked for whose job the server has not named yet: not to be asked for again meanwhile.
+    private var starting: Set<String> = []
 
-    var busy: Bool { !runs.isEmpty || !preparing.isEmpty || !waiting.isEmpty }
+    var busy: Bool { !runs.isEmpty || !preparing.isEmpty || !waiting.isEmpty || !starting.isEmpty }
 
     func say(_ text: String?) {
         message = text
@@ -243,7 +253,8 @@ final class CheckStore {
     }
 
     func hasKey(_ name: String) -> Bool { keys.contains { $0.name == name } }
-    func records(for name: String) -> [CheckRecord] { history.filter { $0.account == name } }
+    func records(for name: String) -> [CheckRecord] { checksByAccount[name] ?? [] }
+    func fingerprints(for name: String) -> [FingerprintRecord] { printsByAccount[name] ?? [] }
 
     // MARK: Loading
 
@@ -284,15 +295,40 @@ final class CheckStore {
 
     private func reindex() {
         var seen: [String: Date] = [:], labels: [String: String] = [:]
+        var checks: [String: [CheckRecord]] = [:], prints: [String: [FingerprintRecord]] = [:]
         for record in history {
             labels[record.account] = record.label
+            checks[record.account, default: []].append(record)
             if let date = record.date, date > seen[record.account] ?? .distantPast { seen[record.account] = date }
         }
         for print in fingerprints {
             if let label = print.label, labels[print.account] == nil { labels[print.account] = label }
+            prints[print.account, default: []].append(print)
             if let date = print.date, date > seen[print.account] ?? .distantPast { seen[print.account] = date }
         }
         lastSeen = seen; recordedLabels = labels
+        checksByAccount = checks; printsByAccount = prints
+        recordedNames = Set(checks.keys).union(prints.keys)
+        checkIDs = Set(history.map(\.id)); printIDs = Set(fingerprints.map(\.id))
+    }
+
+    /// One record more, from a check under way: the indexes take it without going over the rest again.
+    private func add(_ record: CheckRecord) {
+        guard checkIDs.insert(record.id).inserted else { return }
+        history.append(record)
+        checksByAccount[record.account, default: []].append(record)
+        if !recordedNames.contains(record.account) { recordedNames.insert(record.account) }
+        recordedLabels[record.account] = record.label
+        if let date = record.date, date > lastSeen[record.account] ?? .distantPast { lastSeen[record.account] = date }
+    }
+
+    private func add(_ print: FingerprintRecord) {
+        guard printIDs.insert(print.id).inserted else { return }
+        fingerprints.append(print)
+        printsByAccount[print.account, default: []].append(print)
+        if !recordedNames.contains(print.account) { recordedNames.insert(print.account) }
+        if let label = print.label, recordedLabels[print.account] == nil { recordedLabels[print.account] = label }
+        if let date = print.date, date > lastSeen[print.account] ?? .distantPast { lastSeen[print.account] = date }
     }
 
     // MARK: Checking
@@ -302,18 +338,21 @@ final class CheckStore {
     /// history under that name carries on. Accounts already being checked are left to it.
     func start(_ kind: CheckKind, _ accounts: [SiteAccount]) async {
         if kind == .fingerprint, !hasFingerprintEnv { say("服务器上还没有装好指纹检测环境，在「账号」右边的菜单里安装。"); return }
-        let taken = Set(runs.values.flatMap(\.names)).union(waiting)
+        let taken = Set(runs.values.flatMap(\.names)).union(waiting).union(starting)
         let targets = accounts.filter { !taken.contains($0.name) }
         guard !targets.isEmpty else { return }
         for account in targets { if let id = account.server?.id { ids[account.name] = id } }
         let names = targets.map(\.name)
         prime(kind, names)
+        // Held until the server names the job: a second press meanwhile would otherwise ask for them again.
+        starting.formUnion(names)
         let body: [String: Any] = ["kind": kind.rawValue, "accounts": targets.map { account -> [String: Any] in
             var item: [String: Any] = ["name": account.name]
             if let id = account.server?.id { item["id"] = id }
             return item
         }]
         let reply = await AdminStore.shared.checks("run", body: body)
+        starting.subtract(names)
         guard case .success(let data) = reply,
               let id = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["job"] as? String else {
             if case .failure(let failure) = reply { say("没能开始检测：\(failure.message)") } else { say("检测服务的回应无法解析") }
@@ -370,25 +409,32 @@ final class CheckStore {
         guard !runs.isEmpty else { return }
         stopping = true
         Task {
-            if case .failure(let failure) = await AdminStore.shared.checks("stop", body: [String: Any]()) { say("停止失败：\(failure.message)") }
+            if case .failure(let failure) = await AdminStore.shared.checks("stop", body: [String: Any]()) {
+                // Nothing was stopped: what comes from the checks still shows.
+                stopping = false
+                say("停止失败：\(failure.message)")
+            }
         }
     }
 
     // MARK: Following a check
 
     private func follow(_ id: String, kind: CheckKind, names: [String]) {
+        // A reload while the check was being asked for may have found it on the server and followed it already.
+        guard runs[id] == nil, !ended.contains(id) else { return }
         runs[id] = Run(kind: kind, names: names)
         Task { await read(id) }
     }
 
     /// Takes the check's events as they come, picking up where it left off when the stream drops, until its end.
     private func read(_ id: String) async {
-        var failures = 0, renew = false
+        var failures = 0
+        var refused: String?  // the token the stream last turned away, to have it renewed
         while let run = runs[id] {
-            guard let token = await AdminStore.shared.token(renew: renew) else {
+            guard let token = await AdminStore.shared.token(replacing: refused) else {
                 lose(id, "登录已失效，看不到这次检测的进度了。"); return
             }
-            renew = false
+            refused = nil
             let inbox = Inbox()
             let from = run.received
             let status: Int
@@ -406,7 +452,7 @@ final class CheckStore {
             guard runs[id] != nil else { return }  // its end came in
             switch status {
             case 200: failures = 0
-            case 401: renew = true; failures += 1
+            case 401: refused = token; failures += 1
             case 404: lose(id, "服务器上已经找不到这次检测了。"); return
             default: failures += 1
             }
@@ -506,11 +552,8 @@ final class CheckStore {
             live[name]?.phase = .idle
             if let data = try? JSONSerialization.data(withJSONObject: event["record"] ?? [:]),
                let record = try? JSONDecoder().decode(CheckRecord.self, from: data) {
-                // A check followed again from its start says what the records already have.
-                if !history.contains(where: { $0.id == record.id }) {
-                    history.append(record)
-                    reindex()
-                }
+                // A check followed again from its start says what the records already have: `add` leaves those.
+                add(record)
                 latest[name] = record
             }
         default: break
@@ -538,22 +581,27 @@ final class CheckStore {
             live[name]?.fingerprinting = false
             if let data = try? JSONSerialization.data(withJSONObject: event["record"] ?? [:]),
                let record = try? JSONDecoder().decode(FingerprintRecord.self, from: data) {
-                if !fingerprints.contains(where: { $0.id == record.id }) {
-                    fingerprints.append(record)
-                    reindex()
-                }
+                add(record)
                 latestFingerprint[name] = record
             }
         }
     }
 
     /// Runs a script here that prints one JSON event per line, handing each to `handle`. Returns what it wrote to
-    /// stderr. The CLI checks still run on this Mac.
-    func stream(_ process: Process, handle: @escaping @MainActor ([String: Any]) -> Void) async -> String {
+    /// stderr. The CLI checks still run on this Mac. A stop through `gate` ends it, also one that came before it started.
+    func stream(_ process: Process, gate: ProcessGate? = nil, handle: @escaping @MainActor ([String: Any]) -> Void) async -> String {
         await Task.detached(priority: .userInitiated) {
             let out = Pipe(), err = Pipe()
             process.standardOutput = out; process.standardError = err
+            if gate?.cancelled == true { return "" }
             do { try process.run() } catch { return "无法启动：\(error.localizedDescription)" }
+            gate?.started(process)
+            // stderr is read beside stdout: a script that fills its pipe there would otherwise wait for ever while
+            // this waits for its stdout to end.
+            let errReader = err.fileHandleForReading
+            async let errData: Data = withCheckedContinuation { done in
+                DispatchQueue.global(qos: .utility).async { done.resume(returning: errReader.readDataToEndOfFile()) }
+            }
             let reader = out.fileHandleForReading
             var buffer = Data()
             // Every whole line one read brings goes over in a single hop, so a burst of events is one update here
@@ -578,7 +626,7 @@ final class CheckStore {
                 await emit(lines)
             }
             if !buffer.isEmpty { await emit([buffer]) }
-            let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let text = String(decoding: await errData, as: UTF8.self)
             process.waitUntilExit()
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }.value
@@ -601,6 +649,9 @@ final class CheckStore {
     /// 正常 or 异常 by hand, or nil to clear.
     func mark(_ record: CheckRecord, _ value: String?) {
         for i in history.indices where history[i].id == record.id { history[i].mark = value }
+        if let list = checksByAccount[record.account] {
+            for i in list.indices where list[i].id == record.id { checksByAccount[record.account]?[i].mark = value }
+        }
         if latest[record.account]?.id == record.id { latest[record.account]?.mark = value }
         Task {
             let done = await script(["--mark", record.time, record.account, value ?? "清除"])
@@ -727,6 +778,27 @@ final class CheckStore {
             NSWorkspace.shared.open(url)
             say("已导出并打开 history.csv")
         }
+    }
+}
+
+/// Lets a stop reach a script run here even before it has started: stopped before, it is not started at all, or
+/// ended the moment it has.
+final class ProcessGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var stopped = false
+
+    var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+
+    func started(_ process: Process) {
+        lock.lock(); defer { lock.unlock() }
+        if stopped { process.terminate() } else { self.process = process }
+    }
+
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        stopped = true
+        if let process, process.isRunning { process.terminate() }
     }
 }
 

@@ -1,22 +1,27 @@
 import SwiftUI
 import AppKit
 
-/// Ciallo's swimlanes, in the 站点详情 window: one lane per account on a shared time axis, a mark for every
+/// Ciallo's swimlanes, in the 站点详情 window (and 用量's 降智检测, a lane a line): one lane per account on a shared time axis, a mark for every
 /// Ciallo check (ink for 正常, red for 异常), a faint band while the last verdict holds, and fingerprints on a
 /// thinner track underneath. Checks and fingerprints that failed are left out. Hover a mark to read it; click a lane to open it.
 struct CheckLanes: View {
     let accounts: [SiteAccount]
-    /// Lanes made elsewhere (用量's CLI fingerprints) instead of the relay's accounts.
+    /// Lanes made elsewhere (用量's CLI checks, Ciallo and fingerprints) instead of the relay's accounts.
     private let given: [Lane]?
     /// Clicking a lane opens that account (概览 only).
     var opens = true
     /// Where the right edge rests, for an account whose records stopped (已移除): its last record rather than now.
     var until: Date? = nil
-    @State private var hover: LaneHover?
+    /// The mark under the pointer, read only by the tracks and the line under them: moving over the lanes does not
+    /// make them all again.
+    @State private var hover = LaneHoverState()
     @State private var scroll = LaneScroll()
+    /// Which five lanes are shown, so the legend and the line a mark is read on stay in sight however many accounts there are.
+    @State private var page = 0
     private var checks = CheckStore.shared
 
     init(accounts: [SiteAccount], opens: Bool = true, until: Date? = nil) { self.accounts = accounts; self.given = nil; self.opens = opens; self.until = until }
+    /// Lanes made by the caller, which opens nothing on a click.
     init(lanes: [Lane]) { self.accounts = []; self.given = lanes; self.opens = false }
 
     // Nothing here reads how far the lanes are scrolled: sliding them redraws the axis and the rows, not this.
@@ -25,11 +30,16 @@ struct CheckLanes: View {
             Lane(account: account,
                  checks: checks.records(for: account.name).filter { $0.date != nil && $0.verdict != .failed && $0.verdict != .quota }
                     .sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) },
-                 prints: checks.fingerprints.filter { $0.account == account.name && $0.date != nil && $0.error == nil && $0.prediction != nil })
+                 prints: checks.fingerprints(for: account.name).filter { $0.date != nil && $0.error == nil && $0.prediction != nil })
         }
-        let oldest = given == nil ? lanes.compactMap { $0.checks.first?.date }.min() : lanes.compactMap { $0.prints.compactMap(\.date).min() }.min()
+        // The oldest record of either kind, on any lane: as far back as the lanes go.
+        let oldest = lanes.compactMap { lane in [lane.checks.compactMap(\.date).min(), lane.prints.compactMap(\.date).min()].compactMap { $0 }.min() }.min()
+        let pages = max(1, (lanes.count + LanePager.size - 1) / LanePager.size), page = min(self.page, pages - 1)
         VStack(alignment: .leading, spacing: 0) {
             SiteLabel(title: "检测记录") {
+                if pages > 1 {
+                    LanePager(page: page, pages: pages, count: lanes.count) { self.page = $0; hover.current = nil }.padding(.trailing, 6)
+                }
                 HStack(spacing: 12) {
                     ForEach(LaneSpan.allCases, id: \.self) { item in
                         // Choosing a span, the one in use included, comes back to now (or the last record).
@@ -43,25 +53,16 @@ struct CheckLanes: View {
             }
             SiteSheet {
                 LaneAxis(scroll: scroll).frame(height: 26)
-                ForEach(lanes) { lane in
+                ForEach(lanes[min(lanes.count, page * LanePager.size)..<min(lanes.count, (page + 1) * LanePager.size)]) { lane in
                     Hairline()
                     // One height whatever part of the time axis is in view.
-                    LaneRow(lane: lane, scroll: scroll, hover: $hover)
+                    LaneRow(lane: lane, scroll: scroll, hover: hover)
                         .frame(height: lane.prints.isEmpty ? 40 : 48)
                         .contentShape(Rectangle())
                         .onTapGesture { if opens { SiteSelection.shared.account = lane.id } }
                 }
                 Hairline()
-                Group {
-                    if let hover {
-                        Text(hover.text).foregroundStyle(hover.tint ?? Color.primary).lineLimit(1).truncationMode(.tail)
-                    } else {
-                        LaneLegend()
-                    }
-                }
-                .font(.system(size: 11)).monospacedDigit()
-                .frame(maxWidth: .infinity, minHeight: 16, maxHeight: 16, alignment: .leading)
-                .padding(.horizontal, 14).padding(.vertical, 9)
+                LaneFooter(hover: hover)
             }
             // Two fingers sideways, or a drag, moves along the time axis.
             .onHover { scroll.inside = $0 }
@@ -74,6 +75,59 @@ struct CheckLanes: View {
         .onChange(of: until, initial: true) { scroll.until = until; scroll.back = scroll.home }
         .onAppear { scroll.start() }
         .onDisappear { scroll.stop() }
+    }
+}
+
+/// The mark under the pointer, shared by the tracks and the line under them.
+@Observable @MainActor
+final class LaneHoverState {
+    var current: LaneHover?
+}
+
+/// Under the lanes: what the mark under the pointer is, or the legend.
+private struct LaneFooter: View {
+    let hover: LaneHoverState
+
+    var body: some View {
+        Group {
+            if let hover = hover.current {
+                Text(hover.text).foregroundStyle(hover.tint ?? Color.primary).lineLimit(1).truncationMode(.tail)
+            } else {
+                LaneLegend()
+            }
+        }
+        .font(.system(size: 11)).monospacedDigit()
+        .frame(maxWidth: .infinity, minHeight: 16, maxHeight: 16, alignment: .leading)
+        .padding(.horizontal, 14).padding(.vertical, 9)
+    }
+}
+
+/// ‹ 1–5 / 11 ›: five lanes at a time.
+private struct LanePager: View {
+    static let size = 5
+    let page: Int
+    let pages: Int
+    let count: Int
+    let go: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            step("chevron.left", to: page - 1)
+            Text("\(page * Self.size + 1)–\(min(count, (page + 1) * Self.size)) / \(count)").monospacedDigit()
+                .frame(minWidth: 56)
+            step("chevron.right", to: page + 1)
+        }
+    }
+
+    private func step(_ symbol: String, to target: Int) -> some View {
+        let disabled = target < 0 || target >= pages
+        return Button { go(target) } label: {
+            Image(systemName: symbol).font(.system(size: 9, weight: .semibold))
+                .frame(width: 18, height: 16).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(disabled ? Color.secondary.opacity(0.4) : Color.primary.opacity(0.7))
+        .disabled(disabled)
     }
 }
 
@@ -92,7 +146,17 @@ final class LaneScroll {
     /// A trackpad gesture goes one way from its first move to the end of its glide: along the lanes, or down the page.
     @ObservationIgnored private var sideways: Bool?
 
-    var end: Date { Date().addingTimeInterval(-back) }
+    /// What the lanes show, worked out once for the axis and every row rather than by each: held for a second at
+    /// the same span and place, so they all draw the same stretch of time.
+    var window: LaneWindow {
+        let now = Date(), back = back, span = span
+        if let cached, cached.back == back, cached.span == span, now.timeIntervalSince(cached.at) < 1 { return cached.window }
+        let end = now.addingTimeInterval(-back), start = end.addingTimeInterval(-span.seconds)
+        let window = LaneWindow(start: start, end: end, ticks: LaneTick.ticks(start: start, end: end, span: span))
+        cached = (back, span, now, window)
+        return window
+    }
+    @ObservationIgnored private var cached: (back: TimeInterval, span: LaneSpan, at: Date, window: LaneWindow)?
 
     /// How far back the right edge rests: now, or a little past the last record.
     var home: TimeInterval {
@@ -149,8 +213,8 @@ private struct LaneAxis: View {
     let scroll: LaneScroll
 
     var body: some View {
-        let end = scroll.end, start = end.addingTimeInterval(-scroll.span.seconds)
-        let ticks = LaneTick.ticks(start: start, end: end, span: scroll.span)
+        let window = scroll.window
+        let start = window.start, end = window.end, ticks = window.ticks
         HStack(spacing: 0) {
             Color.clear.frame(width: Lane.header)
             Canvas { context, size in
@@ -169,13 +233,13 @@ private struct LaneAxis: View {
 private struct LaneRow: View {
     let lane: Lane
     let scroll: LaneScroll
-    @Binding var hover: LaneHover?
+    let hover: LaneHoverState
 
     var body: some View {
-        let end = scroll.end, start = end.addingTimeInterval(-scroll.span.seconds)
+        let window = scroll.window
         HStack(spacing: 0) {
-            LaneHeader(lane: lane, start: start, end: end).frame(width: Lane.header, alignment: .leading)
-            LaneTrack(lane: lane, start: start, end: end, ticks: LaneTick.ticks(start: start, end: end, span: scroll.span), hover: $hover)
+            LaneHeader(lane: lane, start: window.start, end: window.end).frame(width: Lane.header, alignment: .leading)
+            LaneTrack(lane: lane, start: window.start, end: window.end, ticks: window.ticks, hover: hover)
         }
     }
 }
@@ -209,6 +273,12 @@ struct LaneHover: Equatable {
     let key: String
     let text: String
     let tint: Color?
+}
+
+struct LaneWindow {
+    let start: Date
+    let end: Date
+    let ticks: [LaneTick]
 }
 
 struct LaneTick {
@@ -266,7 +336,7 @@ private struct LaneHeader: View {
             }
             Group {
                 if shown.isEmpty, !printed.isEmpty, lane.checks.isEmpty {
-                    // A lane of fingerprints only (用量's CLI checks).
+                    // A lane that has fingerprints but no Ciallo at all.
                     Text(same > 0 || differ == 0 ? "指纹一致 \(same)" : "").foregroundStyle(.secondary)
                         + Text(same > 0 && differ > 0 ? " · " : "").foregroundStyle(.secondary)
                         + Text(differ > 0 ? (same > 0 ? "不一致 \(differ)" : "指纹不一致 \(differ)") : "").foregroundStyle(Palette.alarm)
@@ -290,7 +360,7 @@ private struct LaneTrack: View {
     let start: Date
     let end: Date
     let ticks: [LaneTick]
-    @Binding var hover: LaneHover?
+    let hover: LaneHoverState
     @State private var guide: CGFloat?
 
     /// A verdict holds until the next check, but not for more than this — unless a normal check follows a normal one,
@@ -307,6 +377,7 @@ private struct LaneTrack: View {
             let width = geo.size.width, height = geo.size.height
             let main = lane.prints.isEmpty ? height / 2 : height * 0.38
             let low = height * 0.78
+            let hovered = hover.current?.key
             Canvas { context, size in
                 for tick in ticks {
                     let x = Self.x(tick.date, start: start, end: end, width: width)
@@ -330,7 +401,7 @@ private struct LaneTrack: View {
                 }
                 for (record, date) in dated where date >= start && date <= end {
                     let x = Self.x(date, start: start, end: end, width: width)
-                    let on = hover?.key == Self.key(record)
+                    let on = hovered == Self.key(record)
                     let w: CGFloat = on ? 5 : 3.5, h: CGFloat = on ? 18 : 13
                     let color = record.verdict == .normal ? Color.primary : record.verdict == .abnormal ? Palette.alarm : Color.secondary.opacity(0.6)
                     context.fill(Path(roundedRect: CGRect(x: x - w / 2, y: main - h / 2, width: w, height: h), cornerRadius: w / 2), with: .color(color))
@@ -338,7 +409,7 @@ private struct LaneTrack: View {
                 for print in lane.prints {
                     guard let date = print.date, date >= start, date <= end else { continue }
                     let x = Self.x(date, start: start, end: end, width: width)
-                    let r: CGFloat = hover?.key == Self.key(print) ? 5 : 3.8
+                    let r: CGFloat = hovered == Self.key(print) ? 5 : 3.8
                     if print.match == false {
                         context.fill(Path { p in
                             p.move(to: CGPoint(x: x, y: low - r)); p.addLine(to: CGPoint(x: x + r, y: low + r)); p.addLine(to: CGPoint(x: x - r, y: low + r)); p.closeSubpath()
@@ -360,10 +431,11 @@ private struct LaneTrack: View {
                 switch phase {
                 case .active(let point):
                     guide = point.x
-                    hover = nearest(point, width: width, main: main, low: low)
+                    let next = nearest(point, width: width, main: main, low: low)
+                    if next != hover.current { hover.current = next }
                 case .ended:
                     guide = nil
-                    hover = nil
+                    if hover.current != nil { hover.current = nil }
                 }
             }
         }

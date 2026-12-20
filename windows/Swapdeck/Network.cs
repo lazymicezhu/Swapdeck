@@ -1,9 +1,5 @@
 using System.Net;
 using System.Net.Http.Headers;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
 namespace Swapdeck;
 
 public sealed class RelayGuard(HttpMessageHandler inner) : DelegatingHandler(inner)

@@ -25,7 +25,10 @@ final class RefreshClock {
             while !Task.isCancelled {
                 guard let self else { return }
                 if Date() >= (self.next ?? .distantPast) { await self.beat() }
-                try? await Task.sleep(for: .seconds(1))
+                // Asleep until the next beat. A refresh button moves it later: waking at the old time, the loop
+                // just sleeps the rest. At least a second, in case this beat was skipped for one already running.
+                let wait = max(1, (self.next ?? .distantPast).timeIntervalSinceNow)
+                try? await Task.sleep(for: .seconds(wait))
             }
         }
     }

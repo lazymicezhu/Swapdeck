@@ -88,11 +88,10 @@ fi
 cp App/Resources/*Template*.png "$APP/Contents/Resources/"  # menu bar logos
 cp App/Resources/prices.json "$APP/Contents/Resources/"  # LiteLLM prices until the first download
 # Dev edition only: the Ciallo and fingerprint check scripts (copied to the data folder when the 站点 tab opens).
-# The Codex context snapshot is not in the repository; a build without it takes the one already in the data folder.
+# The Codex context snapshot is only for the server's checks (server/checks); nothing on this Mac reads it.
 if (( DEV )); then
   mkdir -p "$APP/Contents/Resources/ciallo"
   cp App/Resources/ciallo/*.py App/Resources/ciallo/*.sh "$APP/Contents/Resources/ciallo/"
-  [ -f App/Resources/ciallo/codex_ciallo_context.json ] && cp App/Resources/ciallo/codex_ciallo_context.json "$APP/Contents/Resources/ciallo/"
 fi
 ditto --norsrc --noextattr Vendor/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framework"
 # The XPC services are only for sandboxed apps.
@@ -148,9 +147,24 @@ codesign --force --sign - "$APP/Contents/Frameworks/Sparkle.framework"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
+# Asks the app to quit. A confirmation dialog holds the reply back, so this gives up after 5 s instead of AppleScript's 2 min.
+quit_app() {
+  osascript -e 'on run {i}' -e 'with timeout of 5 seconds' -e 'quit app id i' -e 'end timeout' -e 'end run' "$1" >/dev/null 2>&1 || true
+}
+
+# Waits up to 10 s for the app to quit (it may be holding a confirmation dialog open), then kills it.
+wait_quit() {
+  local i
+  for i in {1..33}; do pgrep -f "$1" >/dev/null || return 0; sleep 0.3; done
+  pkill -f "$1" 2>/dev/null || true
+  for i in {1..10}; do pgrep -f "$1" >/dev/null || return 0; sleep 0.3; done
+  pkill -9 -f "$1" 2>/dev/null || true
+  sleep 0.3
+}
+
 if (( DEV )); then
-  osascript -e "quit app id \"$BUNDLE_ID\"" >/dev/null 2>&1 || true
-  while pgrep -f "/Applications/Swapdeck Dev\\.app/Contents/MacOS/" >/dev/null; do sleep 0.3; done
+  quit_app "$BUNDLE_ID"
+  wait_quit "/Applications/Swapdeck Dev\\.app/Contents/MacOS/"
   rm -rf "/Applications/$BUNDLE_NAME.app"
   ditto "$APP" "/Applications/$BUNDLE_NAME.app"
   rm -rf "$OUT"
@@ -161,8 +175,8 @@ else
   ditto -c -k --keepParent --norsrc --noextattr "$APP" "./$NAME-$VERSION.zip"
 
   # Replace only the production app (and the pre-1.1 切号.app), leaving Swapdeck Dev.app untouched.
-  for OLD in com.lazymice.swapdeck com.lazymice.qiehao; do osascript -e "quit app id \"$OLD\"" >/dev/null 2>&1 || true; done
-  while pgrep -f "/Applications/(Swapdeck|切号)\\.app/Contents/MacOS/(Swapdeck|QieHao)" >/dev/null; do sleep 0.3; done
+  for OLD in com.lazymice.swapdeck com.lazymice.qiehao; do quit_app "$OLD"; done
+  wait_quit "/Applications/(Swapdeck|切号)\\.app/Contents/MacOS/(Swapdeck|QieHao)"
   rm -rf "/Applications/$NAME.app" "/Applications/切号.app"
   ditto "$APP" "/Applications/$NAME.app"
   rm -rf "$OUT"

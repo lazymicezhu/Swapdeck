@@ -5,3 +5,5 @@ Vendor/
 App/Resources/ciallo/codex_ciallo_context.json
 __pycache__/
 iOS/build/
+/work/
+server/traffic/proxies.conf

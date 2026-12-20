@@ -40,15 +40,22 @@ enum ClaudeConfig {
     }
     static var hasDesktopLibrary: Bool { FileManager.default.fileExists(atPath: desktopLibrary.appendingPathComponent("_meta.json").path) }
 
+    /// When the files `currentBaseURL` reads were last changed (the library folder changes on every atomic save).
+    static func modificationDates() -> [Date?] {
+        [desktopLibrary, desktopLibrary.appendingPathComponent("_meta.json"), settings].map {
+            (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date
+        }
+    }
+
     /// The gateway the desktop app's applied entry points at, else the command line's base URL.
     static func currentBaseURL() -> String? {
         let lib = desktopLibrary
-        if let meta = readJSON(lib.appendingPathComponent("_meta.json")), let applied = meta["appliedId"] as? String,
-           let entry = readJSON(lib.appendingPathComponent("\(applied).json")),
+        if let meta = JSON.object(at: lib.appendingPathComponent("_meta.json")), let applied = meta["appliedId"] as? String,
+           let entry = JSON.object(at: lib.appendingPathComponent("\(applied).json")),
            let url = entry["inferenceGatewayBaseUrl"] as? String {
             return url
         }
-        return (readJSON(settings)?["env"] as? [String: Any])?["ANTHROPIC_BASE_URL"] as? String
+        return (JSON.object(at: settings)?["env"] as? [String: Any])?["ANTHROPIC_BASE_URL"] as? String
     }
 
     /// Points the command line at the relay and fills in a 200K context cap if unset (the first original is backed up).
@@ -83,12 +90,12 @@ enum ClaudeConfig {
     static func applyDesktop(id: UUID, name: String, baseURL: String, token: String) throws -> Bool {
         let lib = desktopLibrary
         let metaURL = lib.appendingPathComponent("_meta.json")
-        guard var meta = readJSON(metaURL) else { return false }
+        guard var meta = JSON.object(at: metaURL) else { return false }
         let entryID = id.uuidString.lowercased()
         let entryURL = lib.appendingPathComponent("\(entryID).json")
         // Start from this relay's entry, else the applied one, so settings like egress hosts carry over.
-        var entry = readJSON(entryURL)
-            ?? (meta["appliedId"] as? String).flatMap { readJSON(lib.appendingPathComponent("\($0).json")) } ?? [:]
+        var entry = JSON.object(at: entryURL)
+            ?? (meta["appliedId"] as? String).flatMap { JSON.object(at: lib.appendingPathComponent("\($0).json")) } ?? [:]
         entry["inferenceProvider"] = "gateway"
         entry["inferenceGatewayBaseUrl"] = baseURL
         entry["inferenceGatewayApiKey"] = token
@@ -108,22 +115,9 @@ enum ClaudeConfig {
         return true
     }
 
-    private static func readJSON(_ url: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
-
     private static func writeJSON(_ object: [String: Any], to url: URL, mode: Int) throws {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .withoutEscapingSlashes]) else {
-            throw Failure.writeFailed
-        }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".qiehao-\(UUID().uuidString).json")
-        guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: mode]) else {
-            throw Failure.writeFailed
-        }
-        guard rename(temporary.path, url.path) == 0 else {
-            try? FileManager.default.removeItem(at: temporary); throw Failure.writeFailed
-        }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .withoutEscapingSlashes]),
+              Disk.replace(url, with: data, mode: mode) else { throw Failure.writeFailed }
     }
 }
 
@@ -133,6 +127,8 @@ final class ClaudeStore {
     static let shared = ClaudeStore()
 
     private(set) var providers: [ClaudeProvider] = []
+    /// Deleted relays, kept only so 用量 still shows their spend under their name and rate.
+    private(set) var retired: [ClaudeProvider] = []
     private(set) var balances: [UUID: (credit: Double, at: Date)] = [:]
     /// 5-hour and weekly windows, for relays that sell seats (sub2api `subscription`).
     private(set) var quotas: [UUID: RelayQuota] = [:]
@@ -144,33 +140,51 @@ final class ClaudeStore {
     @ObservationIgnored private var messageExpiry: Task<Void, Never>?
     /// Bumped when the config files may have changed, so `activeID` is read again.
     private var configVersion = 0
-    /// Always: a switch restarts Claude so it takes effect, and the command line follows the desktop app.
-    let restartClaude = true
-    let syncCLI = true
+    /// The configured base URL as of `configVersion` and the config files' modification dates; `activeID` is read
+    /// on every redraw, and parsing the files each time is wasted work.
+    @ObservationIgnored private var configCache: (version: Int, stamps: [Date?], url: String?)?
+    /// A switch is under way (checking whether Claude is busy), so a second click doesn't start another.
+    @ObservationIgnored private var switching = false
 
     private let defaults = UserDefaults.standard
     private static let file = "claude-providers.json"
-    private struct Saved: Codable { var providers: [ClaudeProvider] }
+    private struct Saved: Codable { var providers: [ClaudeProvider]; var retired: [ClaudeProvider]? }
 
     private init() {
-        providers = Disk.read(Saved.self, Self.file)?.providers ?? []
+        let saved = Disk.read(Saved.self, Self.file)
+        providers = saved?.providers ?? []
+        retired = saved?.retired ?? []
     }
 
     /// The relay the desktop app is configured for now, matched by base URL.
     var activeID: UUID? {
-        _ = configVersion
-        let url = ClaudeConfig.currentBaseURL()
+        let stamps = ClaudeConfig.modificationDates()
+        let url: String?
+        if let configCache, configCache.version == configVersion, configCache.stamps == stamps {
+            url = configCache.url
+        } else {
+            url = ClaudeConfig.currentBaseURL()
+            configCache = (configVersion, stamps, url)
+        }
         return providers.first { Endpoint.sameRoot($0.baseURL, url) }?.id
     }
 
-    private func save() { Disk.write(Saved(providers: providers), Self.file) }
+    private func save() { Disk.write(Saved(providers: providers, retired: retired.isEmpty ? nil : retired), Self.file) }
 
     // MARK: Switching
 
     func switchTo(_ id: UUID) {
-        guard let provider = providers.first(where: { $0.id == id }) else { return }
+        guard !switching, let provider = providers.first(where: { $0.id == id }) else { return }
+        switching = true
+        Task {
+            await perform(provider)
+            switching = false
+        }
+    }
+
+    private func perform(_ provider: ClaudeProvider) async {
         let running = AppActivity.isRunning(AppActivity.claudeBundle)
-        if restartClaude && running && AppActivity.claudeBusy() { BusyAlert.show("Claude"); return }
+        if running, await AppActivity.claudeBusy() { BusyAlert.show("Claude"); return }
         guard let key = Secrets.get(provider.keyAccount), let root = provider.root else {
             message = "\(provider.displayName) 还没有 API Key 或地址无效。"; return
         }
@@ -184,18 +198,16 @@ final class ClaudeStore {
             message = "写入 Claude 桌面端配置失败，仍走原来的线路。"; return
         }
         var note = ""
-        if syncCLI {
-            do { try ClaudeConfig.applyCLI(baseURL: root.absoluteString, token: key) } catch { note = "（命令行配置 ~/.claude/settings.json 没能写入）" }
-        }
+        do { try ClaudeConfig.applyCLI(baseURL: root.absoluteString, token: key) } catch { note = "（命令行配置 ~/.claude/settings.json 没能写入）" }
         configVersion += 1
         let name = provider.displayName
-        if running && restartClaude {
+        if running {
             message = "已切到 \(name)\(note)，正在重启 Claude…"
             AppRestarter.restart(bundle: AppActivity.claudeBundle, appName: "Claude") { [weak self] result in
                 self?.message = "已切到 \(name)\(note)。\(result)"
             }
         } else {
-            message = running ? "已切到 \(name)\(note)。重启 Claude 后生效。" : "已切到 \(name)\(note)。下次打开 Claude 时生效。"
+            message = "已切到 \(name)\(note)。下次打开 Claude 时生效。"
         }
         Task { await refresh(provider) }
     }
@@ -218,7 +230,7 @@ final class ClaudeStore {
         // Already in use: rewrite the config so a new key or URL takes effect on Claude's next start.
         if wasActive, let key = Secrets.get(provider.keyAccount), let root = provider.root {
             _ = try? ClaudeConfig.applyDesktop(id: provider.id, name: provider.displayName, baseURL: root.absoluteString, token: key)
-            if syncCLI { try? ClaudeConfig.applyCLI(baseURL: root.absoluteString, token: key) }
+            try? ClaudeConfig.applyCLI(baseURL: root.absoluteString, token: key)
             configVersion += 1
             message = "已更新 \(provider.displayName)，重启 Claude 后生效。"
         }
@@ -228,21 +240,17 @@ final class ClaudeStore {
 
     func delete(_ id: UUID) {
         guard let provider = providers.first(where: { $0.id == id }), id != activeID else { return }
-        try? Secrets.set([provider.keyAccount: nil, provider.accessAccount: nil])
+        do { try Secrets.set([provider.keyAccount: nil, provider.accessAccount: nil]) } catch {
+            message = "没能删除 \(provider.displayName) 保存的 Key，检查一下本机文件权限。"; return
+        }
         providers.removeAll { $0.id == id }
+        retired.removeAll { $0.id == id }
+        retired.append(provider)
         balances[id] = nil; quotas[id] = nil; errors[id] = nil
         save()
     }
 
-    func move(from source: IndexSet, to destination: Int) {
-        providers.move(fromOffsets: source, toOffset: destination)
-        save()
-    }
-
     func hasKey(_ provider: ClaudeProvider) -> Bool { Secrets.get(provider.keyAccount) != nil }
-
-    /// Re-reads which relay is configured (after another tool changed it).
-    func reloadConfig() { configVersion += 1 }
 
     // MARK: Balance
 
@@ -250,7 +258,9 @@ final class ClaudeStore {
         guard !refreshing else { return }
         refreshing = true
         configVersion += 1
-        for provider in providers where provider.subscription != true { await refresh(provider) }
+        await withTaskGroup(of: Void.self) { group in
+            for provider in providers where provider.subscription != true { group.addTask { await self.refresh(provider) } }
+        }
         await UsageStore.shared.refreshClaudeCode()
         refreshing = false
         refreshedAt = Date()

@@ -28,14 +28,26 @@ final class CodexRelayProxy: @unchecked Sendable {
         return host == "127.0.0.1" && preferredPorts.contains(UInt16(port))
     }
 
+    /// A start in progress, so a second caller waits for it instead of opening another listener.
+    @MainActor private var starting: Task<UInt16?, Never>?
+
     /// Starts (once) on the first free preferred port, or on `wanted` when given and free. Returns the port.
-    @discardableResult
-    func start(upstream: URL, wanted: UInt16? = nil) -> UInt16? {
-        queue.sync { upstreamRoot = upstream }
-        if queue.sync(execute: { listener != nil }) { return port }
+    @MainActor @discardableResult
+    func start(upstream: URL, wanted: UInt16? = nil) async -> UInt16? {
+        setUpstream(upstream)
+        if let starting { return await starting.value }
+        if isRunning { return port }
+        let task = Task.detached { await self.open(wanted: wanted) }
+        starting = task
+        let opened = await task.value
+        starting = nil
+        return opened
+    }
+
+    private func open(wanted: UInt16?) async -> UInt16? {
         let candidates = (wanted.map { [$0] } ?? []) + Self.preferredPorts.filter { $0 != wanted }
         for candidate in candidates {
-            if let listener = makeListener(port: candidate) {
+            if let listener = await makeListener(port: candidate) {
                 queue.sync { self.listener = listener; self.port = candidate }
                 return candidate
             }
@@ -53,25 +65,34 @@ final class CodexRelayProxy: @unchecked Sendable {
         }
     }
 
-    private func makeListener(port: UInt16) -> NWListener? {
+    /// A listener on `port` once it is ready; nil when the port is taken or it isn't ready within 1.5 s.
+    private func makeListener(port: UInt16) async -> NWListener? {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
         guard let listener = try? NWListener(using: parameters) else { return nil }
-        let ready = DispatchSemaphore(value: 0)
-        var ok = false
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready: ok = true; ready.signal()
-            case .failed, .cancelled: ready.signal()
-            default: break
-            }
-        }
         listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
-        listener.start(queue: queue)
-        _ = ready.wait(timeout: .now() + 1.5)
+        let ok = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            // Everything below runs on `queue`, so the first outcome wins without a lock.
+            final class Once: @unchecked Sendable { var done = false }
+            let once = Once()
+            let finish: @Sendable (Bool) -> Void = { ready in
+                guard !once.done else { return }
+                once.done = true
+                listener.stateUpdateHandler = nil
+                continuation.resume(returning: ready)
+            }
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(true)
+                case .failed, .cancelled: finish(false)
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 1.5) { finish(false) }
+        }
         if !ok { listener.cancel(); return nil }
-        listener.stateUpdateHandler = nil
         return listener
     }
 
@@ -151,7 +172,8 @@ private final class ProxyConnection: NSObject, URLSessionDataDelegate, @unchecke
             return
         }
         if let length = head.value("Content-Length").flatMap(Int.init) {
-            readBody(length: length, have: rest) { [weak self] body in self?.forward(head, body: body) }
+            buffer = rest
+            readBody(length: length) { [weak self] body in self?.forward(head, body: body) }
         } else if head.value("Transfer-Encoding")?.lowercased().contains("chunked") == true {
             readChunked(have: rest, body: Data()) { [weak self] body in self?.forward(head, body: body) }
         } else {
@@ -159,15 +181,18 @@ private final class ProxyConnection: NSObject, URLSessionDataDelegate, @unchecke
         }
     }
 
-    private func readBody(length: Int, have: Data, then: @escaping (Data) -> Void) {
-        if have.count >= length { then(have.prefix(length)); return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: max(1, min(1 << 20, length - have.count))) { [weak self] data, _, complete, error in
+    /// Collects the body in `buffer` (appended in place, not copied on every read).
+    private func readBody(length: Int, then: @escaping (Data) -> Void) {
+        if buffer.count >= length {
+            let body = Data(buffer.prefix(length))
+            buffer.removeAll()
+            then(body); return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: max(1, min(1 << 20, length - buffer.count))) { [weak self] data, _, complete, error in
             guard let self else { return }
-            var next = have
-            if let data { next.append(data) }
-            if next.count >= length { then(next.prefix(length)) }
-            else if complete || error != nil { self.close() }
-            else { self.readBody(length: length, have: next, then: then) }
+            if let data { self.buffer.append(data) }
+            if self.buffer.count < length, complete || error != nil { self.close() }
+            else { self.readBody(length: length, then: then) }
         }
     }
 

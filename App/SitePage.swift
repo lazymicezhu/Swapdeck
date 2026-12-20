@@ -16,7 +16,6 @@ struct SitePage: View {
     private let pinned = Int(UserDefaults.standard.string(forKey: "site.open") ?? "")
     private var admin = AdminStore.shared
     private var checks = CheckStore.shared
-    private var runner = SiteRunner.shared
     private var selection = SiteSelection.shared
 
     var body: some View {
@@ -34,15 +33,7 @@ struct SitePage: View {
         .onTapGesture(perform: collapse)
         .siteManagement(signingIn: $signingIn, confirmCleanup: $confirmCleanup)
         .onChange(of: selection.foldTick) { _, _ in collapse() }
-        .onChange(of: checks.live) { old, new in
-            guard !runner.quiet else { return }
-            for (name, now) in new where !opened.contains(name) {
-                let before = old[name] ?? CheckLive()
-                guard (before.running && !now.running) || (before.fingerprinting && !now.fingerprinting) else { continue }
-                auto.insert(name)
-                withAnimation(.snappy(duration: 0.24)) { _ = opened.insert(name) }
-            }
-        }
+        .background(OpenOnFinish(opened: $opened, auto: $auto))
         .task {
             // Read once; after that a finished check and the refresh button read them again, not opening the page.
             if !checks.loaded { await checks.load() }
@@ -144,6 +135,28 @@ struct SitePage: View {
     }
 }
 
+/// Opens a row whose check just ended. Watching `live` here rather than in the page keeps every step of a check
+/// from drawing the whole page again.
+private struct OpenOnFinish: View {
+    @Binding var opened: Set<String>
+    @Binding var auto: Set<String>
+    private var checks: CheckStore { .shared }
+
+    init(opened: Binding<Set<String>>, auto: Binding<Set<String>>) { _opened = opened; _auto = auto }
+
+    var body: some View {
+        Color.clear.onChange(of: checks.live) { old, new in
+            guard !SiteRunner.shared.quiet else { return }
+            for (name, now) in new where !opened.contains(name) {
+                let before = old[name] ?? CheckLive()
+                guard (before.running && !now.running) || (before.fingerprinting && !now.fingerprinting) else { continue }
+                auto.insert(name)
+                withAnimation(.snappy(duration: 0.24)) { _ = opened.insert(name) }
+            }
+        }
+    }
+}
+
 /// What the 站点 tab's toast shows.
 @MainActor var siteMessage: String? { CheckStore.shared.message ?? AdminStore.shared.message }
 
@@ -171,6 +184,8 @@ final class SiteRunner {
 
     func begin(_ account: SiteAccount, _ kind: CheckKind) {
         quiet = false
+        // One account's check is not 全部检测's: a batch that ended must not count it.
+        batch = []
         Task { await checks.start(kind, [account]) }
     }
 
@@ -258,8 +273,10 @@ struct SiteManageMenu: View {
 
     var body: some View {
         Menu {
-            Button("全部指纹检测") { SiteRunner.shared.checkAll(all, .fingerprint) }
-                .disabled(!checks.hasFingerprintEnv || checks.busy || !all.contains(where: \.checkable))
+            // Only those in the ChatGPT group, as 全部检测.
+            let serving = all.filter { $0.inService != false }
+            Button("全部指纹检测") { SiteRunner.shared.checkAll(serving, .fingerprint) }
+                .disabled(!checks.hasFingerprintEnv || checks.busy || !serving.contains(where: \.checkable))
             if !checks.hasFingerprintEnv {
                 Button(checks.installing ? "正在安装指纹环境…" : "安装指纹环境") { Task { await checks.installFingerprintEnv() } }
                     .disabled(checks.installing)
@@ -852,12 +869,10 @@ private struct RowResult: View {
 /// The last Ciallo reply (or the one coming in), how fast it came, and 正常 / 异常 to mark it.
 struct CheckReply: View {
     let account: SiteAccount
-    var marked: () -> Void = {}
     /// Whether the line of timings (首字 · 共 · when) is shown: in the detail window, not on the page.
     var timed = true
-    private var checks = CheckStore.shared
-
-    init(account: SiteAccount, timed: Bool = true, marked: @escaping () -> Void = {}) { self.account = account; self.timed = timed; self.marked = marked }
+    var marked: () -> Void = {}
+    private var checks: CheckStore { .shared }
 
     var body: some View {
         let live = checks.live[account.name] ?? CheckLive()
@@ -965,10 +980,10 @@ struct AdminLoginSheet: View {
             Text(Sub2API.site.host ?? "站点").font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
             Text(tempToken != nil ? "两步验证" : "管理员登录").font(.system(size: 16, weight: .semibold)).padding(.top, 3)
             if tempToken == nil {
-                field("用户名") { TextField("", text: $email) }
-                field("密码") { SecureField("", text: $password) }
+                FormField("用户名") { TextField("", text: $email) }
+                FormField("密码") { SecureField("", text: $password) }
             } else {
-                field("验证码") { TextField("", text: $code) }
+                FormField("验证码") { TextField("", text: $code) }
             }
             if let error {
                 Text(error).font(.system(size: 11.5)).foregroundStyle(Palette.alarm).padding(.top, 12)
@@ -1003,18 +1018,6 @@ struct AdminLoginSheet: View {
         .presentationBackground(Palette.ink)
         .animation(.snappy(duration: 0.22), value: tempToken)
         .animation(.snappy(duration: 0.22), value: error)
-    }
-
-    private func field<Input: View>(_ label: String, @ViewBuilder input: () -> Input) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.system(size: 11)).foregroundStyle(Palette.inkMuted)
-            input()
-                .textFieldStyle(.plain).labelsHidden()
-                .font(.system(size: 13.5))
-                .frame(minHeight: 20)
-            Rectangle().fill(Palette.inkText.opacity(0.18)).frame(height: 1)
-        }
-        .padding(.top, 14)
     }
 
     private func submit() {

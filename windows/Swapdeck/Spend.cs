@@ -11,10 +11,15 @@ public sealed class Spend
         Daily[day] = spend; Balance = balance;
     }
 }
-public sealed class SpendBook(Paths paths)
+public sealed class SpendBook
 {
-    string FileName => Path.Combine(paths.Data, "spend.json");
-    public Dictionary<Guid, Spend> Cards { get; } = Files.Read(Path.Combine(paths.Data, "spend.json")) is { } bytes ? JsonSerializer.Deserialize<Dictionary<Guid, Spend>>(bytes)! : [];
+    string FileName { get; }
+    public Dictionary<Guid, Spend> Cards { get; }
+    public SpendBook(Paths paths)
+    {
+        FileName = Path.Combine(paths.Data, "spend.json");
+        Cards = Files.Load(FileName, bytes => JsonSerializer.Deserialize<Dictionary<Guid, Spend>>(bytes), () => [], "余额记录 spend.json");
+    }
     public void Record(Profile profile, Reading reading)
     {
         if (!Cards.TryGetValue(profile.Id, out var spend)) Cards.Add(profile.Id, spend = new());

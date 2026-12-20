@@ -18,7 +18,12 @@ enum AppActivity {
 
     /// Claude Code (desktop Code tab included) writes ~/.claude/projects/<project>/<session>.jsonl.
     /// A turn is over when the last message is the assistant's with a final stop reason, or the user stopped it.
-    nonisolated static func claudeBusy(now: Date = Date()) -> Bool {
+    /// Walks the transcripts off the main thread.
+    static func claudeBusy() async -> Bool {
+        await Task.detached(priority: .userInitiated) { claudeBusy(now: Date()) }.value
+    }
+
+    private static func claudeBusy(now: Date) -> Bool {
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects", isDirectory: true)
         return recentFiles(in: root, ext: "jsonl", since: now.addingTimeInterval(-window)).contains { claudeOpen($0) }
     }
@@ -53,8 +58,13 @@ enum AppActivity {
     // MARK: Codex
 
     /// Codex writes ~/.codex/sessions/…/rollout-*.jsonl with task_started / task_complete events per turn.
-    nonisolated static func codexBusy(home: URL = CodexFiles.home, now: Date = Date()) -> Bool {
-        let root = home.appendingPathComponent("sessions", isDirectory: true)
+    /// Walks the transcripts off the main thread.
+    static func codexBusy() async -> Bool {
+        await Task.detached(priority: .userInitiated) { codexBusy(now: Date()) }.value
+    }
+
+    private static func codexBusy(now: Date) -> Bool {
+        let root = CodexFiles.home.appendingPathComponent("sessions", isDirectory: true)
         return recentFiles(in: root, ext: "jsonl", since: now.addingTimeInterval(-window)).contains { url in
             for line in tailLines(url).reversed() {
                 if line.contains("\"task_complete\"") || line.contains("\"turn_aborted\"") { return false }
